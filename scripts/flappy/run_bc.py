@@ -1,0 +1,35 @@
+"""Behavior-cloning baseline: train QNet on /tmp/flappy_demos.npz via
+supervised cross-entropy with early stopping, then run a 5-minute greedy
+eval to compare against prior BC best (11.56s avg over 29 runs)."""
+import sys, pathlib
+_here = pathlib.Path(globals().get("__file__", "<exec>"))
+_candidates = [_here.parent] if _here.stem == "run_bc" else []
+_candidates += [pathlib.Path.cwd() / "scripts" / "flappy",
+                pathlib.Path.cwd(),
+                pathlib.Path("/tmp")]
+for _d in _candidates:
+    if (_d / "flappy_dqn.py").exists():
+        sys.path.insert(0, str(_d))
+        break
+
+from flappy_dqn import behavior_clone, evaluate_endless
+
+WEIGHTS = "/tmp/flappy_qnet_bc.pt"
+
+behavior_clone(
+    demos_path="/tmp/flappy_demos.npz",
+    weights_path=WEIGHTS,
+    epochs=200,         # ceiling — early stopping will end it sooner
+    batch_size=64,
+    lr=1e-3,
+    val_frac=0.10,
+    patience=15,        # stop if no val improvement for 15 epochs
+)
+
+print("\n--- Greedy eval on BC weights (5 min, screencast) ---")
+# Use the endless eval for a tight estimate; prior 60s eval was too noisy
+# (only ~7-9 sample runs). 5 min gives ~25-30 runs.
+runs = evaluate_endless(weights_path=WEIGHTS,
+                        duration_s=300,
+                        report_every_s=30.0,
+                        use_screencast=True)

@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+
+# Local artifacts (these live in /tmp during runs; only the committed
+# scripts/flappy/*.csv and *.txt are kept as historical reference).
+*.npz
+*.pt
+/tmp/

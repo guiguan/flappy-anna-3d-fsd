@@ -1,0 +1,21 @@
+t=  20.0s  deaths=  2  steps=  161  longest=115 (11.5s)  avg_recent20=73.5 (7.35s)
+t=  40.1s  deaths=  6  steps=  291  longest=115 (11.5s)  avg_recent20=46.8 (4.68s)
+t=  60.1s  deaths=  9  steps=  448  longest=115 (11.5s)  avg_recent20=48.7 (4.87s)
+t=  80.2s  deaths= 12  steps=  602  longest=115 (11.5s)  avg_recent20=49.8 (4.98s)
+t= 100.6s  deaths= 15  steps=  764  longest=115 (11.5s)  avg_recent20=50.9 (5.09s)
+t= 120.9s  deaths= 19  steps=  910  longest=115 (11.5s)  avg_recent20=47.9 (4.79s)
+t= 141.0s  deaths= 22  steps= 1072  longest=115 (11.5s)  avg_recent20=46.2 (4.62s)
+t= 161.0s  deaths= 25  steps= 1234  longest=115 (11.5s)  avg_recent20=46.4 (4.64s)
+t= 181.7s  deaths= 29  steps= 1385  longest=115 (11.5s)  avg_recent20=47.4 (4.74s)
+t= 201.8s  deaths= 32  steps= 1547  longest=115 (11.5s)  avg_recent20=44.6 (4.47s)
+t= 221.8s  deaths= 35  steps= 1707  longest=115 (11.5s)  avg_recent20=45.9 (4.58s)
+t= 241.9s  deaths= 38  steps= 1868  longest=115 (11.5s)  avg_recent20=47.0 (4.70s)
+t= 261.9s  deaths= 42  steps= 2013  longest=115 (11.5s)  avg_recent20=46.1 (4.61s)
+t= 283.4s  deaths= 46  steps= 2172  longest=115 (11.5s)  avg_recent20=46.3 (4.63s)
+
+=== ENDLESS EVAL FINAL ===
+  elapsed:   300s   total_steps: 2331
+  deaths:    47
+  longest:   121 steps  (~12.1s)
+  avg life:  48.6 steps  (~4.86s)
+  baseline (v9 scripted): ~4 s avg

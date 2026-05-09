@@ -1,0 +1,1165 @@
+"""Flappy Anna 3D DQN agent — single-file implementation."""
+import csv
+import json
+import pathlib
+import random
+import threading
+import time, base64, io
+from collections import deque
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from PIL import Image
+
+# Pre-imported by browser-harness when this is `exec`d in its scope:
+#   cdp, js, click_at_xy, press_key, capture_screenshot, ...
+# When this file is *imported* (rather than exec'd directly), the helpers
+# live in __main__ (run.py) which does `from .helpers import *`.
+# Look them up lazily at call-time so `import flappy_dqn` succeeds without
+# the helpers being present at module-load time.
+import sys as _sys
+
+def _get_helper(name):
+    # browser-harness exec()s scripts with run.py's globals, which has all
+    # helpers from `from .helpers import *`. Look there first, then try __main__.
+    for mod_name in ("browser_harness.run", "__main__"):
+        mod = _sys.modules.get(mod_name)
+        if mod and hasattr(mod, name):
+            return getattr(mod, name)
+    raise AttributeError(f"browser-harness helper '{name}' not found — run via browser-harness -c")
+
+# Cache helper resolution on first call. If browser-harness patches a helper at
+# runtime the cache will freeze the old reference — safe for our startup-fixed use.
+def _make_proxy(name):
+    cache = []
+    def call(*a, **kw):
+        if not cache:
+            cache.append(_get_helper(name))
+        return cache[0](*a, **kw)
+    return call
+
+cdp         = _make_proxy("cdp")
+js          = _make_proxy("js")
+click_at_xy = _make_proxy("click_at_xy")
+
+# --- Config ---
+CLIP    = {"x": 0, "y": 50, "width": 1134, "height": 700, "scale": 0.4}
+CENTER  = (567, 396)
+HOLD_MS = 50
+VK_SPACE = 32
+FRAME_STACK = 4
+RESIZE  = (84, 84)
+
+
+def _slow_press():
+    cdp("Input.dispatchKeyEvent", type="keyDown", key=" ",
+        code="Space", windowsVirtualKeyCode=VK_SPACE, nativeVirtualKeyCode=VK_SPACE)
+    time.sleep(HOLD_MS / 1000)
+    cdp("Input.dispatchKeyEvent", type="keyUp", key=" ",
+        code="Space", windowsVirtualKeyCode=VK_SPACE, nativeVirtualKeyCode=VK_SPACE)
+
+
+def _install_warn_hook():
+    js("""
+      if (!window.__annaLog) {
+        window.__annaLog = [];
+        const orig = console.warn;
+        console.warn = function(...args) {
+          const s = args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ');
+          window.__annaLog.push({t: performance.now(), msg: s});
+          if (window.__annaLog.length > 600) window.__annaLog.shift();
+          orig.apply(console, args);
+        };
+      }
+      window.__annaLog.length = 0;
+      window.__annaLastDeathT = performance.now();
+      return 1;
+    """)
+
+
+def _latest_new_death():
+    return js("""
+      const log = window.__annaLog || [];
+      const last = window.__annaLastDeathT || 0;
+      const news = log.filter(e => e.t > last && e.msg.includes('death'));
+      if (news.length) {
+        window.__annaLastDeathT = news[news.length - 1].t;
+        return {n: news.length, msg: news[news.length - 1].msg};
+      }
+      return null;
+    """)
+
+
+def _grab_rgb():
+    res = cdp("Page.captureScreenshot", format="jpeg", quality=55, clip=CLIP)
+    return np.asarray(Image.open(io.BytesIO(base64.b64decode(res["data"]))))
+
+
+# --- Screencast capture (no flicker) -----------------------------------------
+# Page.captureScreenshot forces a synchronous frame composite on every call,
+# which on macOS shows up as a brief flicker. Page.startScreencast taps the
+# browser's existing render pipeline instead — the user sees the same smooth
+# gameplay a real player would. We must ACK every frame or screencast pauses.
+_SCREENCAST_STARTED = False
+_SCREENCAST_LAST = None     # cached numpy array, used as fallback if no frame yet
+_drain_events    = _make_proxy("drain_events")
+
+
+def _start_screencast(every_nth_frame=3, max_width=1134, max_height=793, quality=55):
+    """Begin a Page.startScreencast stream. Idempotent."""
+    global _SCREENCAST_STARTED
+    if _SCREENCAST_STARTED:
+        return
+    cdp("Page.startScreencast", format="jpeg", quality=quality,
+        maxWidth=max_width, maxHeight=max_height,
+        everyNthFrame=every_nth_frame)
+    _SCREENCAST_STARTED = True
+
+
+def _stop_screencast():
+    global _SCREENCAST_STARTED
+    if not _SCREENCAST_STARTED:
+        return
+    cdp("Page.stopScreencast")
+    _SCREENCAST_STARTED = False
+
+
+def _grab_rgb_screencast(deadline_s=0.4):
+    """Drain CDP events; return latest screencastFrame as a numpy array, with the
+    same crop region as `_grab_rgb()` (CLIP). ACKs the frame so the stream
+    continues. Falls back to the last cached frame, then to captureScreenshot,
+    if no fresh screencast frame has arrived yet."""
+    global _SCREENCAST_LAST
+    deadline = time.time() + deadline_s
+    while True:
+        events = _drain_events()
+        latest_params = None
+        latest_session = None
+        for e in events:
+            if e.get("method") == "Page.screencastFrame":
+                latest_params  = e["params"]
+                latest_session = e.get("session_id")
+        if latest_params:
+            cdp("Page.screencastFrameAck",
+                sessionId=latest_params["sessionId"],
+                session_id=latest_session)
+            arr = np.asarray(Image.open(io.BytesIO(
+                base64.b64decode(latest_params["data"]))))
+            # Crop to match CLIP region. Screencast emits the whole viewport,
+            # scaled by maxWidth/maxHeight ratio. We crop top-strip (sky/score)
+            # and right-most edge so the network sees the same image as before.
+            H, W = arr.shape[:2]
+            # CLIP was {x:0, y:50, w:1134, h:700} of the 1134×793 viewport.
+            y0 = int(round(H * 50  / 793))
+            y1 = int(round(H * 750 / 793))
+            x1 = int(round(W * 1134 / 1134))   # full width
+            arr = arr[y0:y1, :x1, :]
+            _SCREENCAST_LAST = arr
+            return arr
+        if time.time() >= deadline:
+            break
+        time.sleep(0.005)
+    if _SCREENCAST_LAST is not None:
+        return _SCREENCAST_LAST
+    # Hard fallback — first frame hasn't arrived yet.
+    return _grab_rgb()
+
+
+def _state_label(arr):
+    """Coarse screen-state label used only for restart driving, not for the agent.
+    Thresholds are scaled by image area so the same calibration works whether
+    the input is a small captureScreenshot (~454x280, 127k px) or a full
+    screencast frame (~1134x700, 794k px)."""
+    H, W = arr.shape[:2]
+    scale = (W * H) / (454 * 280)
+    pink_thresh  =  500 * scale
+    cream_thresh = 1500 * scale
+    r = arr[:, :, 0].astype(int); g = arr[:, :, 1].astype(int); b = arr[:, :, 2].astype(int)
+    pink  = ((r > 200) & (g > 130) & (g < 180) & (b > 130) & (b < 180)).sum()
+    cream = ((r > 220) & (g > 180) & (g < 230) & (b > 130) & (b < 200)).sum()
+    if pink  > pink_thresh:  return "GAMEOVER"
+    if cream > cream_thresh: return "TITLE"
+    return "GAME"
+
+
+def _to_84(arr):
+    """RGB array (H, W, 3) → grayscale 84×84 float32 in [0,1]."""
+    img = Image.fromarray(arr).convert("L").resize(RESIZE, Image.BILINEAR)
+    return np.asarray(img, dtype=np.float32) / 255.0
+
+
+# --- Source-driven state read (training time only) -------------------------
+# When the game is served from a dev build with the agent-wedge applied
+# (see /Users/guiguan/Documents/Projects/flappy-anna-3d/src/main.ts —
+# `window.__agentState` is set every frame), we can read playerY,
+# worldOffset, mode, and the active obstacles' gapCenterY directly.
+# This is TRAINING-TIME ONLY — the deployed policy still acts on pixels.
+def _agent_state():
+    """Return dict from window.__agentState, or None if not exposed."""
+    return js("return window.__agentState ? window.__agentState : null;")
+
+
+# --- Reward shaping: gap-alignment bonus -----------------------------------
+# The pillars in Flappy Anna come in pairs (top + bottom) with a 5-world-unit
+# gap centered at a randomized `gapCenterY`. The camera follows Anna, so when
+# Anna's altitude matches the gap's altitude the gap appears at the SCREEN
+# CENTER. We compute that alignment from the raw screenshot and turn it into
+# a per-step bonus that the agent's actions can change (jumping shifts Anna's
+# altitude → shifts the gap's screen-y).
+
+GAP_TARGET_Y_NORM = 0.50      # ideal screen-y for gap center (camera-centered)
+GAP_BONUS_MAX     = 0.10      # max bonus per step when perfectly aligned
+PILLAR_R_LO, PILLAR_R_HI = 150, 220
+PILLAR_G_LO, PILLAR_G_HI = 120, 195
+PILLAR_B_LO, PILLAR_B_HI =  85, 160
+
+
+def _gap_alignment_bonus(arr):
+    """Return alignment bonus in [0, GAP_BONUS_MAX]. Detect tan pillar pixels
+    in a strip just right of Anna's x-position, find the largest vertical run
+    of non-pillar rows (the gap), and reward proximity to screen center."""
+    H, W = arr.shape[:2]
+    r = arr[:, :, 0].astype(int)
+    g = arr[:, :, 1].astype(int)
+    b = arr[:, :, 2].astype(int)
+    pillar = ((r > PILLAR_R_LO) & (r < PILLAR_R_HI) &
+              (g > PILLAR_G_LO) & (g < PILLAR_G_HI) &
+              (b > PILLAR_B_LO) & (b < PILLAR_B_HI) &
+              (r > b + 30) & (r >= g + 5))
+    strip = pillar[:, int(W * 0.55): int(W * 0.95)]
+    per_row = strip.sum(axis=1)
+    if per_row.max() < 10:
+        return 0.0                           # no pillar visible
+    threshold = max(8, int(per_row.max() // 3))
+    is_pillar_row = per_row > threshold
+    # largest contiguous run of non-pillar rows = gap
+    best_n = best_start = 0
+    cur_start = -1
+    cur_n = 0
+    for i in range(H):
+        if not is_pillar_row[i]:
+            if cur_start < 0:
+                cur_start = i
+            cur_n += 1
+            if cur_n > best_n:
+                best_n = cur_n
+                best_start = cur_start
+        else:
+            cur_start = -1
+            cur_n = 0
+    if best_n < int(H * 0.10):               # gap too small to be the real gap
+        return 0.0
+    gap_y_norm = (best_start + best_n / 2) / H
+    diff = abs(gap_y_norm - GAP_TARGET_Y_NORM)
+    return float(max(0.0, 1.0 - 2.0 * diff) * GAP_BONUS_MAX)
+
+
+# Game-source constants (from src/constants.ts and ObstacleSpawner.ts).
+# Used to compute the exact alignment bonus from window.__agentState.
+GAP_HALF_WORLD       = 2.5    # half of GAP=5; pillar is "safe" within ±2.5
+WORLD_GROUND_Y       = 0.5
+WORLD_CEILING_Y      = 15.0
+
+
+def _gap_alignment_bonus_from_state(state):
+    """Source-truth version of the gap-alignment bonus. Reads the next
+    obstacle's gapCenterY from window.__agentState and computes how far
+    Anna's playerY is from it. Returns 0..GAP_BONUS_MAX."""
+    if state is None or state.get("mode") != 1:
+        return 0.0
+    pY = state["playerY"]
+    pX = state["worldOffset"]      # Anna's x in world coords
+    obstacles = state.get("obstacles") or []
+    # Find the next obstacle ahead (smallest x > pX).
+    ahead = [o for o in obstacles if o["x"] >= pX - 0.1]
+    if not ahead:
+        return 0.0
+    nxt = min(ahead, key=lambda o: o["x"])
+    diff = abs(pY - nxt["gapCenterY"])
+    # Linear: max bonus when perfectly aligned, zero at distance 5 (= 2x gap radius).
+    bonus = max(0.0, 1.0 - diff / 5.0) * GAP_BONUS_MAX
+    return float(bonus)
+
+
+def _lock_viewport():
+    """Force the page to 1134x793 with deviceScaleFactor=2. Idempotent —
+    safe to call repeatedly. Required because CLIP, _state_label thresholds,
+    and gap detection are calibrated for that resolution."""
+    cdp("Emulation.setDeviceMetricsOverride",
+        width=1134, height=793, deviceScaleFactor=2, mobile=False)
+
+
+class FlappyEnv:
+    """Gym-like wrapper. Observation: (4, 84, 84) float32. Action: {0,1}."""
+
+    def __init__(self, shaping=False, use_screencast=False, use_state_wedge=False):
+        _lock_viewport()
+        _install_warn_hook()
+        self._frames = deque(maxlen=FRAME_STACK)
+        self._shaping = shaping
+        self._use_screencast = use_screencast
+        self._use_state_wedge = use_state_wedge
+        if use_screencast:
+            _start_screencast()
+        self._grab = _grab_rgb_screencast if use_screencast else _grab_rgb
+        # Sanity check: if asked for the state wedge, confirm it's available.
+        if use_state_wedge:
+            s = _agent_state()
+            if s is None:
+                raise RuntimeError(
+                    "use_state_wedge=True but window.__agentState is undefined. "
+                    "Make sure the dev build with the wedge in main.ts is loaded."
+                )
+
+    def _stack(self):
+        return np.stack(list(self._frames), axis=0)
+
+    def _state(self, arr):
+        """Return one of 'GAME' / 'TITLE' / 'GAMEOVER'. Prefers the wedge
+        (mode int → label) when available, falls back to pixel detection."""
+        if self._use_state_wedge:
+            s = _agent_state()
+            if s is not None:
+                m = s.get("mode")
+                return {1: "GAME", 0: "TITLE", 2: "GAMEOVER"}.get(m, "GAMEOVER")
+        return _state_label(arr)
+
+    def _reach_game(self, deadline_s=6.0):
+        # Belt-and-braces: send BOTH click_at_xy (mousedown -> game's
+        # jumpJustPressed) AND slow_press (Space -> jumpStarted via keys set).
+        # Either alone has failed in different browser/focus states; one of
+        # the two reliably advances the state machine.
+        t0 = time.time()
+        while time.time() - t0 < deadline_s:
+            arr = self._grab()
+            st = self._state(arr)
+            if st == "GAME":
+                return True, arr
+            if st == "GAMEOVER":
+                time.sleep(0.55)        # GAME OVER 30-frame input cooldown
+                click_at_xy(*CENTER)
+                _slow_press()
+                time.sleep(0.30)
+            else:  # TITLE
+                click_at_xy(*CENTER)
+                _slow_press()
+                time.sleep(0.30)
+        return False, arr
+
+    def reset(self):
+        click_at_xy(*CENTER)
+        time.sleep(0.30)
+        ok, arr = self._reach_game()
+        if not ok:
+            raise RuntimeError("FlappyEnv.reset(): could not reach GAME state within deadline")
+        # Drain any death warns from the start-up jitter
+        _latest_new_death()
+        f = _to_84(arr)
+        self._frames.clear()
+        for _ in range(FRAME_STACK):
+            self._frames.append(f)
+        return self._stack()
+
+    def step(self, action):
+        if action == 1:
+            _slow_press()
+        else:
+            time.sleep(HOLD_MS / 1000)   # match the slow_press cadence so step rate is stable
+        arr = self._grab()
+        d = _latest_new_death()
+        done = d is not None
+        reward = -1.0 if done else 0.10
+        if self._shaping and not done:
+            if self._use_state_wedge:
+                # Source-truth: read playerY + active obstacles from the
+                # game's own state. Cleaner than pixel detection.
+                reward += _gap_alignment_bonus_from_state(_agent_state())
+            else:
+                reward += _gap_alignment_bonus(arr)
+        f = _to_84(arr)
+        self._frames.append(f)
+        return self._stack(), float(reward), bool(done)
+
+
+class QNet(nn.Module):
+    def __init__(self, n_actions=2, in_channels=FRAME_STACK):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, 16, kernel_size=8, stride=4)
+        self.conv2 = nn.Conv2d(16, 32, kernel_size=4, stride=2)
+        self.conv3 = nn.Conv2d(32, 32, kernel_size=3, stride=1)
+        self.fc1   = nn.Linear(32 * 7 * 7, 128)
+        self.fc2   = nn.Linear(128, n_actions)
+
+    def forward(self, x):
+        x = F.relu(self.conv1(x))
+        x = F.relu(self.conv2(x))
+        x = F.relu(self.conv3(x))
+        x = x.flatten(1)
+        x = F.relu(self.fc1(x))
+        return self.fc2(x)
+
+
+class ReplayBuffer:
+    def __init__(self, capacity=10_000):
+        # Each entry stores two (4, 84, 84) float32 arrays — ~225 KB/entry.
+        # 10k capacity ≈ 2.25 GB peak RSS; budget accordingly on small machines.
+        self._buf    = deque(maxlen=capacity)   # FIFO self-play
+        self._pinned = []                        # never-evicted (e.g. demos)
+
+    def push(self, s, a, r, s2, d):
+        self._buf.append((s, a, r, s2, d))
+
+    def push_pinned(self, s, a, r, s2, d):
+        self._pinned.append((s, a, r, s2, d))
+
+    def sample(self, batch_size, pinned_frac=0.25):
+        """Sample a batch. If pinned transitions exist, allocate up to
+        `pinned_frac` of the batch to them — guarantees demo experience is
+        in every gradient update regardless of self-play eviction."""
+        n_main = batch_size
+        n_pinned = 0
+        if self._pinned:
+            target_pinned = int(round(batch_size * pinned_frac))
+            n_pinned = min(target_pinned, len(self._pinned))
+            n_main = batch_size - n_pinned
+            if n_main > len(self._buf):
+                # Self-play buffer too small — take more from pinned.
+                shortfall = n_main - len(self._buf)
+                extra = min(shortfall, len(self._pinned) - n_pinned)
+                n_pinned += extra
+                n_main -= extra
+        main_items   = random.sample(self._buf, n_main) if n_main > 0 else []
+        pinned_items = random.sample(self._pinned, n_pinned) if n_pinned > 0 else []
+        items = main_items + pinned_items
+        s_b  = np.stack([x[0] for x in items]).astype(np.float32, copy=False)
+        a_b  = np.array([x[1] for x in items], dtype=np.int64)
+        r_b  = np.array([x[2] for x in items], dtype=np.float32)
+        s2_b = np.stack([x[3] for x in items]).astype(np.float32, copy=False)
+        d_b  = np.array([x[4] for x in items], dtype=np.float32)
+        return s_b, a_b, r_b, s2_b, d_b
+
+    def __len__(self):
+        return len(self._buf) + len(self._pinned)
+
+    def n_main(self):
+        return len(self._buf)
+
+    def n_pinned(self):
+        return len(self._pinned)
+
+    def save(self, path):
+        """Persist the buffer as a single .npz. Stacks all entries into 5
+        contiguous arrays (sb, a, r, s2, d) so loading is one mmap-friendly
+        call. Saves uint8-quantized states to keep file size bounded
+        (~50 MB for 5 k entries vs ~1.1 GB raw float32)."""
+        n = len(self._buf)
+        if n == 0:
+            return
+        s_arr  = np.empty((n, FRAME_STACK, 84, 84), dtype=np.uint8)
+        s2_arr = np.empty((n, FRAME_STACK, 84, 84), dtype=np.uint8)
+        a_arr  = np.empty(n, dtype=np.int64)
+        r_arr  = np.empty(n, dtype=np.float32)
+        d_arr  = np.empty(n, dtype=np.float32)
+        for i, (s, a, r, s2, d) in enumerate(self._buf):
+            s_arr[i]  = (s  * 255.0).astype(np.uint8)
+            s2_arr[i] = (s2 * 255.0).astype(np.uint8)
+            a_arr[i]  = a
+            r_arr[i]  = r
+            d_arr[i]  = d
+        np.savez(path, s=s_arr, a=a_arr, r=r_arr, s2=s2_arr, d=d_arr)
+
+    def load(self, path):
+        """Inverse of save(). Pushes loaded transitions onto the FIFO self-play
+        buffer; if the file holds more than `capacity`, only the most recent
+        entries survive (deque eviction)."""
+        data = np.load(path)
+        s_arr  = data["s"];  a_arr = data["a"];  r_arr = data["r"]
+        s2_arr = data["s2"]; d_arr = data["d"]
+        for i in range(len(a_arr)):
+            self._buf.append((
+                s_arr[i].astype(np.float32) / 255.0,
+                int(a_arr[i]),
+                float(r_arr[i]),
+                s2_arr[i].astype(np.float32) / 255.0,
+                bool(d_arr[i]),
+            ))
+
+    def load_pinned(self, path):
+        """Load transitions into the pinned section (never evicted). Use for
+        DQfD-style demonstrations that should appear in every gradient batch."""
+        data = np.load(path)
+        s_arr  = data["s"];  a_arr = data["a"];  r_arr = data["r"]
+        s2_arr = data["s2"]; d_arr = data["d"]
+        for i in range(len(a_arr)):
+            self._pinned.append((
+                s_arr[i].astype(np.float32) / 255.0,
+                int(a_arr[i]),
+                float(r_arr[i]),
+                s2_arr[i].astype(np.float32) / 255.0,
+                bool(d_arr[i]),
+            ))
+
+
+def _epsilon(step, eps_start=1.0, eps_end=0.05, decay_steps=5_000):
+    frac = min(step / decay_steps, 1.0)
+    return eps_start + (eps_end - eps_start) * frac
+
+
+# --- Live agent-view visualization (HTTP server) ---------------------------
+# Stands up a tiny HTTP server inside the training process. Open the URL it
+# prints in a browser tab and watch the agent's POV in real time:
+#   * 4 stacked grayscale frames (the network's actual input)
+#   * chosen action this step (NO-OP / JUMP)
+#   * Q-values for both actions
+#   * episode/step counters
+
+_VIZ_HTML_PATH = pathlib.Path(__file__).parent / "agent_view.html"
+
+
+def _read_viz_html():
+    """Read the viz page from disk on every call so HTML edits take effect on
+    the next page-reload without needing to restart the training process.
+    Falls back to a minimal placeholder if the file is missing."""
+    try:
+        return _VIZ_HTML_PATH.read_bytes()
+    except FileNotFoundError:
+        return (b"<!doctype html><body style='font-family:sans-serif;padding:20px'>"
+                b"agent_view.html not found at " + str(_VIZ_HTML_PATH).encode() +
+                b"</body>")
+
+
+_VIZ_INSTANCES = {}   # port -> _AgentVizServer (singleton per port)
+
+
+class _AgentVizServer:
+    """Lightweight HTTP server publishing the latest (frame_stack, action, ...)
+    so a browser tab can render the agent's POV in real time. Singleton per
+    port — multiple constructors return the same instance so train()→eval()
+    transitions don't disconnect the viz tab."""
+
+    def __new__(cls, port=8200):
+        if port in _VIZ_INSTANCES:
+            return _VIZ_INSTANCES[port]
+        inst = super().__new__(cls)
+        _VIZ_INSTANCES[port] = inst
+        return inst
+
+    def __init__(self, port=8200):
+        if hasattr(self, "_inited") and self._inited:
+            return
+        self._inited = True
+        self.port = port
+        self._latest = {"frames": None, "action": None, "q0": None, "q1": None,
+                        "episode": None, "step": None, "epsilon": None,
+                        "reward": None, "ret": None, "playerY": None, "gapY": None}
+        self._lock = threading.Lock()
+        self._server = None
+        self._thread = None
+        # Build server
+        viz = self
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/" or self.path == "/index.html":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(_read_viz_html())
+                elif self.path.startswith("/state.json"):
+                    with viz._lock:
+                        body = json.dumps(viz._latest).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404); self.end_headers()
+            def log_message(self, *args, **kwargs):
+                pass  # quiet
+        self._server = HTTPServer(("127.0.0.1", port), _H)
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                         daemon=True)
+        self._thread.start()
+        print(f"[viz] open http://127.0.0.1:{port}/ in a new tab to watch the agent")
+
+    def update(self, frame_stack=None, action=None, q_values=None,
+               episode=None, step=None, epsilon=None, reward=None, ret=None,
+               playerY=None, gapY=None):
+        """Push latest data. frame_stack: (4, 84, 84) float32 in [0,1].
+        q_values: tensor or array of shape (2,)."""
+        upd = {}
+        if frame_stack is not None:
+            # Encode each of the 4 frames as a small PNG, base64 them.
+            frames_b64 = []
+            for i in range(frame_stack.shape[0]):
+                img = (frame_stack[i] * 255).astype(np.uint8)
+                buf = io.BytesIO()
+                Image.fromarray(img, mode="L").save(buf, format="PNG")
+                frames_b64.append(base64.b64encode(buf.getvalue()).decode())
+            upd["frames"] = frames_b64
+        if action is not None:
+            upd["action"] = int(action)
+        if q_values is not None:
+            try:
+                qv = q_values.detach().cpu().numpy().reshape(-1)
+            except AttributeError:
+                qv = np.asarray(q_values).reshape(-1)
+            upd["q0"] = float(qv[0])
+            upd["q1"] = float(qv[1])
+        for k, v in [("episode", episode), ("step", step),
+                     ("epsilon", epsilon), ("reward", reward),
+                     ("ret", ret), ("playerY", playerY), ("gapY", gapY)]:
+            if v is not None:
+                upd[k] = float(v) if isinstance(v, (int, float, np.floating)) else v
+
+        with self._lock:
+            self._latest.update(upd)
+
+    def stop(self):
+        if self._server:
+            self._server.shutdown()
+            self._server = None
+
+
+def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
+          weights_path="/tmp/flappy_qnet.pt", warmup=500,
+          init_weights_path=None, eps_start=1.0, eps_end=0.05,
+          decay_steps=5_000, shaping=False,
+          replay_path=None, replay_capacity=10_000,
+          use_screencast=False, optimizer_path=None, lr=1e-4,
+          demos_path=None, pinned_demos_path=None,
+          use_state_wedge=False, viz_port=None):
+    """Train DQN. If `init_weights_path` is set, warm-start the online net
+    (useful for continuation). If `replay_path` is set, load the replay buffer
+    from that .npz on entry (if it exists) and save back to it on exit so
+    trajectory data persists across runs. If `optimizer_path` is set, the Adam
+    optimizer's m/v moments are loaded on entry and saved on exit so momentum
+    survives across train() calls (avoids per-round destabilization).
+
+    `eps_start` / `eps_end` / `decay_steps` control the exploration schedule.
+    If `shaping=True`, the env adds a per-step gap-alignment bonus.
+    If `use_screencast=True`, the env reads frames from Page.startScreencast
+    instead of Page.captureScreenshot — flicker-free for a watching user."""
+    env       = FlappyEnv(shaping=shaping, use_screencast=use_screencast,
+                          use_state_wedge=use_state_wedge)
+    viz       = _AgentVizServer(port=viz_port) if viz_port else None
+    online    = QNet()
+    target    = QNet()
+    if init_weights_path is not None:
+        online.load_state_dict(torch.load(init_weights_path, map_location="cpu"))
+        print(f"warm-started online net from {init_weights_path}")
+    target.load_state_dict(online.state_dict())
+    target.eval()
+    rb        = ReplayBuffer(capacity=replay_capacity)
+    if replay_path is not None and pathlib.Path(replay_path).exists():
+        rb.load(replay_path)
+        print(f"loaded {len(rb)} transitions from {replay_path}")
+    if demos_path is not None and pathlib.Path(demos_path).exists():
+        before = len(rb)
+        rb.load(demos_path)
+        print(f"loaded {len(rb) - before} demo transitions from {demos_path}")
+    if pinned_demos_path is not None and pathlib.Path(pinned_demos_path).exists():
+        rb.load_pinned(pinned_demos_path)
+        print(f"loaded {rb.n_pinned()} PINNED demo transitions from {pinned_demos_path}")
+    opt       = optim.Adam(online.parameters(), lr=lr)
+    if optimizer_path is not None and pathlib.Path(optimizer_path).exists():
+        opt.load_state_dict(torch.load(optimizer_path, map_location="cpu"))
+        print(f"loaded optimizer state from {optimizer_path}")
+
+    BATCH = 32
+    GAMMA = 0.99
+    LEARN_EVERY = 4
+    SYNC_EVERY = 500
+
+    def eps_now(s):
+        return _epsilon(s, eps_start=eps_start, eps_end=eps_end, decay_steps=decay_steps)
+
+    step = 0
+    log_rows = []
+    log_f = open(log_path, "w", newline="")
+    log = csv.writer(log_f); log.writerow(["episode", "return", "length", "epsilon", "avg_loss"])
+
+    try:
+        for ep in range(total_episodes):
+            s = env.reset()
+            done = False
+            ep_return = 0.0
+            ep_length = 0
+            ep_losses = []
+            while not done:
+                eps = eps_now(step)
+                with torch.no_grad():
+                    qv = online(torch.from_numpy(s).unsqueeze(0))
+                if random.random() < eps:
+                    a = random.choice([0, 1])
+                else:
+                    a = int(qv.argmax(dim=1).item())
+
+                s2, r, done = env.step(a)
+                rb.push(s, a, r, s2, done)
+
+                if viz is not None:
+                    # Pull current world state for the viz only — never
+                    # leaks into the policy.
+                    ag = _agent_state() if use_state_wedge else None
+                    pY = ag.get("playerY") if ag else None
+                    next_gap = None
+                    if ag and (ag.get("obstacles") or []):
+                        ahead = [o for o in ag["obstacles"] if o["x"] >= ag["worldOffset"] - 0.1]
+                        if ahead:
+                            next_gap = min(ahead, key=lambda o: o["x"])["gapCenterY"]
+                    viz.update(frame_stack=s, action=a, q_values=qv[0],
+                               episode=ep, step=ep_length, epsilon=eps,
+                               reward=r, ret=ep_return + r,
+                               playerY=pY, gapY=next_gap)
+
+                s = s2
+                step += 1
+                ep_return += r
+                ep_length += 1
+
+                if len(rb) > warmup and step % LEARN_EVERY == 0:
+                    s_b, a_b, r_b, s2_b, d_b = rb.sample(BATCH)
+                    s_t   = torch.from_numpy(s_b)
+                    s2_t  = torch.from_numpy(s2_b)
+                    a_t   = torch.from_numpy(a_b)
+                    r_t   = torch.from_numpy(r_b)
+                    d_t   = torch.from_numpy(d_b)
+                    q_pred = online(s_t).gather(1, a_t.unsqueeze(1)).squeeze(1)
+                    with torch.no_grad():
+                        q_next = target(s2_t).max(dim=1).values
+                        q_target = r_t + GAMMA * q_next * (1.0 - d_t)
+                    loss = F.smooth_l1_loss(q_pred, q_target)
+                    opt.zero_grad()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(online.parameters(), 10.0)
+                    opt.step()
+                    ep_losses.append(loss.item())
+
+                if step % SYNC_EVERY == 0:
+                    target.load_state_dict(online.state_dict())
+
+            avg_loss = (sum(ep_losses) / len(ep_losses)) if ep_losses else 0.0
+            row = (ep, round(ep_return, 2), ep_length, round(eps, 3), round(avg_loss, 4))
+            log.writerow(row); log_f.flush()
+            log_rows.append(row)
+            print(f"ep={ep:3d}  R={ep_return:6.2f}  len={ep_length:3d}  eps={eps:.3f}  loss={avg_loss:.4f}")
+    finally:
+        log_f.close()
+
+    torch.save(online.state_dict(), weights_path)
+    print(f"saved weights to {weights_path}")
+    if replay_path is not None:
+        rb.save(replay_path)
+        print(f"saved {len(rb)} transitions to {replay_path}")
+    if optimizer_path is not None:
+        torch.save(opt.state_dict(), optimizer_path)
+        print(f"saved optimizer state to {optimizer_path}")
+    return log_rows
+
+
+def evaluate(weights_path="/tmp/flappy_qnet.pt", duration_s=60,
+             trace_path="/tmp/flappy_eval_trace.txt", use_screencast=False,
+             use_state_wedge=False, viz_port=None):
+    env = FlappyEnv(use_screencast=use_screencast,
+                    use_state_wedge=use_state_wedge)
+    viz = _AgentVizServer(port=viz_port) if viz_port else None
+    net = QNet()
+    net.load_state_dict(torch.load(weights_path, map_location="cpu"))
+    net.eval()
+
+    deaths = 0
+    total_steps = 0
+    runs = []   # length of each life
+    cur_run = 0
+    trace = []  # (step, action, reward)
+
+    s = env.reset()
+    t0 = time.time()
+    while time.time() - t0 < duration_s:
+        with torch.no_grad():
+            qv = net(torch.from_numpy(s).unsqueeze(0))
+        a = int(qv.argmax(dim=1).item())
+        s2, r, done = env.step(a)
+        trace.append((total_steps, a, round(r, 2)))
+        if viz is not None:
+            ag = _agent_state() if use_state_wedge else None
+            pY = ag.get("playerY") if ag else None
+            next_gap = None
+            if ag and (ag.get("obstacles") or []):
+                ahead = [o for o in ag["obstacles"] if o["x"] >= ag["worldOffset"] - 0.1]
+                if ahead:
+                    next_gap = min(ahead, key=lambda o: o["x"])["gapCenterY"]
+            viz.update(frame_stack=s, action=a, q_values=qv[0],
+                       episode=deaths, step=cur_run, epsilon=0.0,
+                       reward=r, ret=None, playerY=pY, gapY=next_gap)
+        s = s2
+        total_steps += 1
+        cur_run += 1
+        if done:
+            deaths += 1
+            runs.append(cur_run)
+            cur_run = 0
+            s = env.reset()
+    if cur_run > 0:
+        runs.append(cur_run)
+
+    with open(trace_path, "w") as f:
+        for row in trace:
+            f.write(repr(row) + "\n")
+
+    avg_life_steps = (sum(runs) / len(runs)) if runs else 0
+    avg_life_s = avg_life_steps * 0.1   # ~10 Hz step rate
+    print(f"=== EVAL ===")
+    print(f"  duration:   {duration_s}s   total_steps: {total_steps}")
+    print(f"  deaths:     {deaths}")
+    if runs:
+        print(f"  longest:    {max(runs)} steps  (~{0.1*max(runs):.1f}s)")
+    else:
+        print(f"  no runs")
+    print(f"  avg life:   {avg_life_steps:.1f} steps  (~{avg_life_s:.2f}s)")
+    print(f"  baseline (v9 scripted): ~4 s avg")
+    return runs
+
+
+def evaluate_endless(weights_path="/tmp/flappy_qnet.pt", duration_s=None,
+                     report_every_s=20.0, use_screencast=False,
+                     use_state_wedge=False, viz_port=None):
+    """Greedy rollout that keeps restarting on death. Runs until `duration_s`
+    elapses (or forever if None — Ctrl-C to stop). Prints rolling stats every
+    `report_every_s`. Set `use_screencast=True` for flicker-free playback."""
+    env = FlappyEnv(use_screencast=use_screencast,
+                    use_state_wedge=use_state_wedge)
+    viz = _AgentVizServer(port=viz_port) if viz_port else None
+    net = QNet()
+    net.load_state_dict(torch.load(weights_path, map_location="cpu"))
+    net.eval()
+
+    runs = []
+    cur_run = 0
+    total_steps = 0
+    deaths = 0
+    last_report = time.time()
+    t0 = time.time()
+
+    s = env.reset()
+    try:
+        while True:
+            if duration_s is not None and time.time() - t0 >= duration_s:
+                break
+            with torch.no_grad():
+                qv = net(torch.from_numpy(s).unsqueeze(0))
+            a = int(qv.argmax(dim=1).item())
+            s_in = s
+            s, r, done = env.step(a)
+            if viz is not None:
+                ag = _agent_state() if use_state_wedge else None
+                pY = ag.get("playerY") if ag else None
+                next_gap = None
+                if ag and (ag.get("obstacles") or []):
+                    ahead = [o for o in ag["obstacles"] if o["x"] >= ag["worldOffset"] - 0.1]
+                    if ahead:
+                        next_gap = min(ahead, key=lambda o: o["x"])["gapCenterY"]
+                viz.update(frame_stack=s_in, action=a, q_values=qv[0],
+                           episode=deaths, step=cur_run, epsilon=0.0,
+                           reward=r, ret=None, playerY=pY, gapY=next_gap)
+            total_steps += 1
+            cur_run += 1
+            if done:
+                deaths += 1
+                runs.append(cur_run)
+                cur_run = 0
+                s = env.reset()
+            now = time.time()
+            if now - last_report >= report_every_s and runs:
+                recent = runs[-20:]
+                print(f"t={now-t0:6.1f}s  deaths={deaths:3d}  steps={total_steps:5d}  "
+                      f"longest={max(runs):3d} ({0.1*max(runs):.1f}s)  "
+                      f"avg_recent20={sum(recent)/len(recent):.1f} ({0.1*sum(recent)/len(recent):.2f}s)")
+                last_report = now
+    except KeyboardInterrupt:
+        print("\\ninterrupted")
+    if cur_run > 0:
+        runs.append(cur_run)
+
+    avg = sum(runs) / len(runs) if runs else 0
+    print()
+    print(f"=== ENDLESS EVAL FINAL ===")
+    print(f"  elapsed:   {time.time()-t0:.0f}s   total_steps: {total_steps}")
+    print(f"  deaths:    {deaths}")
+    print(f"  longest:   {max(runs) if runs else 0} steps  (~{0.1*max(runs) if runs else 0:.1f}s)")
+    print(f"  avg life:  {avg:.1f} steps  (~{0.1*avg:.2f}s)")
+    print(f"  baseline (v9 scripted): ~4 s avg")
+    return runs
+
+
+# --- Behavior cloning -------------------------------------------------------
+def behavior_clone(demos_path="/tmp/flappy_demos.npz",
+                   weights_path="/tmp/flappy_qnet_bc.pt",
+                   epochs=30, batch_size=64, lr=1e-3, val_frac=0.1,
+                   patience=0):
+    """Supervised cross-entropy training of QNet on (state, action) pairs from
+    human demos. The QNet's two output logits are interpreted as
+    P(no_jump) / P(jump). Class weighting handles the strong jump-imbalance
+    (~5% of frames are jumps in our demos)."""
+    import sys as _s
+    _s.stdout.reconfigure(line_buffering=True)
+
+    rb = ReplayBuffer(capacity=200_000)
+    rb.load(demos_path)
+    n_total = len(rb)
+    if n_total == 0:
+        raise RuntimeError(f"no demos found in {demos_path}")
+
+    # Stack demos into tensors. We only need s and a; r/s2/done are unused.
+    s_all = np.stack([t[0] for t in rb._buf]).astype(np.float32)
+    a_all = np.array([t[1] for t in rb._buf], dtype=np.int64)
+
+    # Train/val split (deterministic for reproducibility)
+    rng = np.random.default_rng(0)
+    perm = rng.permutation(n_total)
+    n_val = int(n_total * val_frac)
+    val_idx, train_idx = perm[:n_val], perm[n_val:]
+    s_train = torch.from_numpy(s_all[train_idx])
+    a_train = torch.from_numpy(a_all[train_idx])
+    s_val   = torch.from_numpy(s_all[val_idx])
+    a_val   = torch.from_numpy(a_all[val_idx])
+
+    n_jumps_train = int(a_train.sum().item())
+    n_train = len(a_train)
+    print(f"BC dataset: total={n_total}  train={n_train}  val={n_val}")
+    print(f"  train jumps: {n_jumps_train} ({100*n_jumps_train/max(n_train,1):.1f}%)")
+
+    # Class-weighted cross-entropy. Without this the network collapses to
+    # "always predict no-jump" (95%-ish accuracy, useless policy).
+    pos_weight = (n_train - n_jumps_train) / max(n_jumps_train, 1)
+    weights = torch.tensor([1.0, float(pos_weight)], dtype=torch.float32)
+    print(f"  class weight for 'jump': {pos_weight:.2f}")
+
+    net = QNet()
+    opt = optim.Adam(net.parameters(), lr=lr)
+
+    best_val_score = -1.0
+    best_epoch = 0
+    best_state = None
+    epochs_since_best = 0
+    for epoch in range(1, epochs + 1):
+        net.train()
+        perm = torch.randperm(n_train)
+        running_loss, n_batches = 0.0, 0
+        for start in range(0, n_train, batch_size):
+            idx = perm[start:start + batch_size]
+            logits = net(s_train[idx])
+            loss = F.cross_entropy(logits, a_train[idx], weight=weights)
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
+            opt.step()
+            running_loss += loss.item()
+            n_batches += 1
+        train_loss = running_loss / max(n_batches, 1)
+
+        net.eval()
+        with torch.no_grad():
+            t_logits = net(s_train)
+            t_pred = t_logits.argmax(1)
+            t_acc = (t_pred == a_train).float().mean().item()
+            t_jump_R = float(((t_pred == 1) & (a_train == 1)).sum()) / max(int(a_train.sum().item()), 1)
+            t_jump_P = float(((t_pred == 1) & (a_train == 1)).sum()) / max(int((t_pred == 1).sum().item()), 1)
+            if n_val > 0:
+                v_pred = net(s_val).argmax(1)
+                v_acc  = (v_pred == a_val).float().mean().item()
+                v_jump_R = float(((v_pred == 1) & (a_val == 1)).sum()) / max(int(a_val.sum().item()), 1)
+                v_jump_P = float(((v_pred == 1) & (a_val == 1)).sum()) / max(int((v_pred == 1).sum().item()), 1)
+                v_no_jump_R = float(((v_pred == 0) & (a_val == 0)).sum()) / max(int((a_val == 0).sum().item()), 1)
+                # Selection metric: balanced accuracy across jump / no-jump.
+                # Plain val_acc rewards "always no-jump" collapse (~93% acc).
+                v_balanced = 0.5 * (v_jump_R + v_no_jump_R)
+                # Tie-break: F1 on jumps.
+                v_f1 = (2 * v_jump_P * v_jump_R / max(v_jump_P + v_jump_R, 1e-9))
+                v_score = v_balanced + 0.01 * v_f1   # nudge toward higher F1 on ties
+            else:
+                v_acc = v_jump_R = v_jump_P = v_no_jump_R = v_balanced = v_score = float("nan")
+
+        print(f"epoch {epoch:3d}/{epochs}  loss={train_loss:.4f}  "
+              f"train_acc={100*t_acc:.1f}% jR={100*t_jump_R:.0f}% jP={100*t_jump_P:.0f}%  "
+              f"val_bal={100*v_balanced:.1f}% (acc={100*v_acc:.1f}% jR={100*v_jump_R:.0f}% jP={100*v_jump_P:.0f}%)")
+
+        if v_score > best_val_score:
+            best_val_score = v_score
+            best_epoch = epoch
+            best_state = {k: v.clone() for k, v in net.state_dict().items()}
+            epochs_since_best = 0
+        else:
+            epochs_since_best += 1
+            if patience > 0 and epochs_since_best >= patience:
+                print(f"\nearly stop: no val_score improvement for {patience} epochs "
+                      f"(best @ epoch {best_epoch}, val_balanced={100*best_val_score:.1f}%)")
+                break
+
+    if best_state is not None:
+        net.load_state_dict(best_state)
+        print(f"\nrestored best-val weights from epoch {best_epoch} "
+              f"(val_balanced={100*best_val_score:.1f}%)")
+    torch.save(net.state_dict(), weights_path)
+    print(f"saved BC weights to {weights_path}")
+    return net
+
+
+# --- Human demo recording ---------------------------------------------------
+def record_demos(duration_s=300, output="/tmp/flappy_demos.npz",
+                 every_nth_frame=6):
+    """Capture human gameplay as (s, a, r, s2, done) transitions for use as
+    DQfD-style demonstrations. The user plays the game in their browser; we
+    sit in a 10Hz loop, label each frame with 'did the user press in the
+    previous 100ms?', and detect deaths via the existing console.warn hook.
+    Saves to `output` in the same .npz format as ReplayBuffer.save."""
+    # Force line-buffered stdout so the user actually sees status updates as
+    # they happen (Python uses block-buffering when stdout is redirected to
+    # a file via `>`).
+    import sys as _s
+    _s.stdout.reconfigure(line_buffering=True)
+
+    _install_warn_hook()
+
+    # Hook every input the game accepts as a "flap". `record_press` writes a
+    # JS-time-stamp into a window-scope array we can query from Python.
+    js("""
+      window.__userActions = [];
+      const recordPress = () => window.__userActions.push(performance.now());
+      // Use {capture:true} so we see events even if a child element stops
+      // propagation. Listening on both document and window catches every
+      // realistic dispatch path.
+      for (const target of [document, window]) {
+        target.addEventListener('keydown', (e) => {
+          if ((e.code === 'Space' || e.code === 'Enter') && !e.repeat) recordPress();
+        }, true);
+        target.addEventListener('mousedown', recordPress, true);
+        target.addEventListener('touchstart', recordPress, true);
+      }
+      console.log("demo recorder: input hook installed");
+      return 1;
+    """)
+
+    _start_screencast(every_nth_frame=every_nth_frame)
+
+    # Drain any pre-existing death warns so the recorder starts with a clean
+    # death-event ledger.
+    _latest_new_death()
+
+    print(f"\n=== DEMO RECORDING — play the game! ({duration_s}s) ===")
+    print("Use Space, click, or tap to flap. After dying, click/tap to restart.")
+    print(f"Frames will be sampled at ~{60//every_nth_frame} Hz.")
+    print("\n!! SWITCH TO YOUR CHROME WINDOW NOW. !!")
+    print("   The duration timer starts only after the game is in PLAY state.")
+    print("   You drive every state transition: click GAMEOVER -> TITLE, "
+          "click TITLE -> GAME, then play.\n")
+
+    js("window.__userActions = [];")
+    # Wait (forever, until interrupted) for the user to actually be playing —
+    # i.e. state == GAME and they've sent at least one input. Polling the
+    # state directly is more reliable than just waiting for input, because the
+    # first 1-2 inputs may just advance the state machine.
+    seen_input = False
+    while True:
+        arr = _grab_rgb_screencast()
+        st = _state_label(arr)
+        n_inputs = js("return (window.__userActions||[]).length;") or 0
+        if n_inputs > 0 and not seen_input:
+            seen_input = True
+            print(f"  input received ({n_inputs}). waiting for GAME state...")
+        if st == "GAME" and seen_input:
+            print(f"  GAME state reached — recording for {duration_s}s now.\n")
+            break
+        time.sleep(0.10)
+
+    rb = ReplayBuffer(capacity=100_000)
+    frames = deque(maxlen=FRAME_STACK)
+    prev_state = None
+    last_press_query_t = 0.0     # JS performance.now() of last query (ms)
+    cur_run_steps = 0
+    n_episodes = 0
+    n_frames_skipped = 0
+    last_diag = time.time()
+
+    t_start = time.time()
+    try:
+        while time.time() - t_start < duration_s:
+            # Every 10 seconds, print a one-line status so the user can see
+            # whether the recorder is seeing input + frames.
+            if time.time() - last_diag > 10.0:
+                n_acts = js("return (window.__userActions||[]).length;") or 0
+                print(f"  [{time.time()-t_start:5.1f}s] tuples={len(rb)}  "
+                      f"episodes={n_episodes}  total_input_events={n_acts}  "
+                      f"current_run={cur_run_steps}")
+                last_diag = time.time()
+            arr = _grab_rgb_screencast()
+            st = _state_label(arr)
+            if st != "GAME":
+                # Skip non-play frames; reset the frame stack so we don't
+                # produce transitions that span a death/respawn boundary.
+                if prev_state is not None or cur_run_steps > 0:
+                    pass  # episode already ended
+                frames.clear()
+                prev_state = None
+                cur_run_steps = 0
+                n_frames_skipped += 1
+                continue
+
+            f = _to_84(arr)
+            frames.append(f)
+            if len(frames) < FRAME_STACK:
+                continue
+            cur_state = np.stack(frames)
+
+            if prev_state is not None:
+                # Action label: how many presses since the last query?
+                presses = js(f"""
+                  const arr = window.__userActions || [];
+                  const cutoff = {last_press_query_t};
+                  const recent = arr.filter(t => t >= cutoff);
+                  return recent.length;
+                """)
+                action = 1 if (presses or 0) > 0 else 0
+
+                # Death check
+                d = _latest_new_death()
+                done = d is not None
+                reward = -1.0 if done else 0.10
+
+                rb.push(prev_state, action, reward, cur_state, done)
+                cur_run_steps += 1
+
+                if done:
+                    n_episodes += 1
+                    elapsed = time.time() - t_start
+                    print(f"  [{elapsed:5.1f}s] episode {n_episodes}: "
+                          f"{cur_run_steps} steps (~{0.1*cur_run_steps:.1f}s)")
+                    cur_run_steps = 0
+                    frames.clear()
+                    prev_state = None
+                    # update query cutoff so we don't carry stale presses
+                    last_press_query_t = js("return performance.now();")
+                    continue
+
+            # Update query cutoff = the JS-side timestamp at this very moment,
+            # so the NEXT iteration's "did user press since" query covers
+            # exactly this 100ms slice and nothing older.
+            last_press_query_t = js("return performance.now();")
+            prev_state = cur_state
+    except KeyboardInterrupt:
+        print("\n  interrupted")
+
+    rb.save(output)
+    print(f"\n=== RECORDING DONE ===")
+    print(f"  saved {len(rb)} transitions to {output}")
+    print(f"  episodes:        {n_episodes}")
+    print(f"  non-play frames: {n_frames_skipped}")
+    if cur_run_steps:
+        print(f"  (last run was incomplete: {cur_run_steps} steps)")
+    return rb
