@@ -50,6 +50,9 @@ browser-harness -c 'cdp("Emulation.clearDeviceMetricsOverride")'
   - `run_record_demos_synth.py` — record synthetic-expert demos via the
     wedge oracle (`window.__agentState`); saves to
     `/tmp/flappy_demos_synth.npz` in the same format as human demos
+  - `run_record_and_train_synth.py` — same as above, but also trains a
+    QNet online during recording (class-balanced mini-batches from a
+    ring buffer); saves to `/tmp/flappy_qnet_bc_online.pt`
   - `run_bc_synth.py` — BC trained on the synthetic-expert corpus; saves
     to `/tmp/flappy_qnet_bc_synth.pt`
 - **Tests** (`test_*.py`):

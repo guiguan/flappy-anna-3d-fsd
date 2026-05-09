@@ -1462,7 +1462,12 @@ def record_demos_synth(target_transitions=50_000,
                        output="/tmp/flappy_demos_synth.npz",
                        expert_depth=_EXPERT_TREE_DEPTH,
                        use_screencast=True,
-                       report_every_s=15.0):
+                       report_every_s=15.0,
+                       online_bc_weights=None,
+                       online_bc_lr=1e-3,
+                       online_bc_batch=64,
+                       online_bc_buffer=2000,
+                       online_bc_step_every=1):
     """Generate synthetic-expert demos by driving FlappyEnv with
     `_synthetic_expert_action`. Records pixel transitions in the same .npz
     format as `record_demos`, so `behavior_clone(demos_path=...)` consumes
@@ -1476,6 +1481,14 @@ def record_demos_synth(target_transitions=50_000,
     `expert_depth` controls the forward-simulation tree-search depth (each
     step branches on jump/no-jump, so 2^depth leaves per call). Default 8
     is ~0.8 s lookahead and ~1 ms/decision.
+
+    Online BC (if `online_bc_weights` is set): a QNet trains on the
+    expert's actions in parallel with recording. We keep two ring buffers
+    (jump / no-jump) of recent (s, a) pairs, so each gradient mini-batch
+    is class-balanced (avoids the "always predict no-jump" collapse from
+    the natural ~5% jump rate). One gradient step per agent decision by
+    default. Weights are saved at the end and snapshotted every 10k
+    transitions to {weights}.10k.pt, {weights}.20k.pt, etc.
     """
     import sys as _s
     _s.stdout.reconfigure(line_buffering=True)
@@ -1485,10 +1498,26 @@ def record_demos_synth(target_transitions=50_000,
                     use_state_wedge=True)
     rb  = ReplayBuffer(capacity=max(target_transitions, 100_000))
 
+    online_bc = online_bc_weights is not None
+    if online_bc:
+        bc_net = QNet()
+        bc_opt = optim.Adam(bc_net.parameters(), lr=online_bc_lr)
+        # Class-balanced sampling — each batch has equal jump / no-jump
+        # samples so the loss isn't dominated by the 95% no-jump frames.
+        jump_buf   = deque(maxlen=online_bc_buffer)
+        nojump_buf = deque(maxlen=online_bc_buffer)
+        bc_step_count = 0
+        last_loss = float("nan")
+        next_snapshot = 10_000
+
     print(f"\n=== SYNTHETIC-EXPERT DEMO RECORDING ===")
     print(f"  target transitions: {target_transitions}")
     print(f"  expert_depth:       {expert_depth}")
     print(f"  output:             {output}")
+    if online_bc:
+        print(f"  online BC weights:  {online_bc_weights}")
+        print(f"    lr={online_bc_lr}  batch={online_bc_batch}  "
+              f"buffer={online_bc_buffer}/class  step_every={online_bc_step_every}")
 
     s = env.reset()
     cur_run = 0
@@ -1504,20 +1533,64 @@ def record_demos_synth(target_transitions=50_000,
             s2, r, done = env.step(a)
             rb.push(s, a, r, s2, done)
             cur_run += 1
+
+            if online_bc:
+                # Add to the appropriate per-class ring buffer. We hold a
+                # tensor of the float32 frame stack (no copy in PyTorch).
+                s_tensor = torch.from_numpy(s)
+                if a == 1:
+                    jump_buf.append(s_tensor)
+                else:
+                    nojump_buf.append(s_tensor)
+                # Class-balanced gradient step when both buffers have
+                # enough samples for a half-batch.
+                half = online_bc_batch // 2
+                if (len(jump_buf) >= half and len(nojump_buf) >= half
+                    and len(rb) % online_bc_step_every == 0):
+                    j_idx = random.sample(range(len(jump_buf)), half)
+                    n_idx = random.sample(range(len(nojump_buf)), half)
+                    s_batch = torch.stack(
+                        [jump_buf[i] for i in j_idx]
+                        + [nojump_buf[i] for i in n_idx]
+                    )
+                    a_batch = torch.tensor(
+                        [1] * half + [0] * half, dtype=torch.int64
+                    )
+                    s_batch = _augment_batch(s_batch)
+                    bc_net.train()
+                    logits = bc_net(s_batch)
+                    loss = F.cross_entropy(logits, a_batch)
+                    bc_opt.zero_grad()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(bc_net.parameters(), 10.0)
+                    bc_opt.step()
+                    last_loss = loss.item()
+                    bc_step_count += 1
+                # Periodic snapshot.
+                if len(rb) >= next_snapshot:
+                    snap_path = f"{online_bc_weights}.{next_snapshot // 1000}k.pt"
+                    torch.save(bc_net.state_dict(), snap_path)
+                    print(f"    [{time.time()-t_start:6.1f}s] BC snapshot @ "
+                          f"{len(rb)} → {snap_path}  loss={last_loss:.3f}  "
+                          f"steps={bc_step_count}")
+                    next_snapshot += 10_000
+
             if done:
                 n_episodes += 1
                 elapsed = time.time() - t_start
+                bc_str = f"  bc_loss={last_loss:.3f}" if online_bc else ""
                 print(f"  [{elapsed:6.1f}s] episode {n_episodes}: "
                       f"{cur_run} steps (~{0.1*cur_run:.1f}s)  "
-                      f"total={len(rb)}/{target_transitions}")
+                      f"total={len(rb)}/{target_transitions}{bc_str}")
                 cur_run = 0
                 s = env.reset()
             else:
                 s = s2
             now = time.time()
             if now - last_report >= report_every_s:
+                bc_str = f"  bc_loss={last_loss:.3f} bc_steps={bc_step_count}" if online_bc else ""
                 print(f"  [{now-t_start:6.1f}s] tuples={len(rb)}  "
-                      f"episodes={n_episodes}  current_run={cur_run}")
+                      f"episodes={n_episodes}  current_run={cur_run}{bc_str}")
                 last_report = now
     except KeyboardInterrupt:
         print("\n  interrupted")
@@ -1527,4 +1600,8 @@ def record_demos_synth(target_transitions=50_000,
     print(f"  saved {len(rb)} transitions to {output}")
     print(f"  episodes:  {n_episodes}")
     print(f"  elapsed:   {time.time()-t_start:.1f}s")
+    if online_bc:
+        torch.save(bc_net.state_dict(), online_bc_weights)
+        print(f"  online BC weights → {online_bc_weights}  "
+              f"(loss={last_loss:.3f}, steps={bc_step_count})")
     return rb
