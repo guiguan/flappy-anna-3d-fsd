@@ -10,13 +10,10 @@ venv/
 .vscode/
 .idea/
 
-# Local artifacts (model weights and most replay/eval .npz live in /tmp
-# during runs; only the committed scripts/flappy/*.csv and *.txt are kept
-# as historical reference).
+# Local artifacts (model weights, replay buffers, and demo recordings).
+# Demo .npz files written under data/training/ are large (~250 MB per
+# 5-min session) and aren't committed — back them up manually if you
+# want them to survive across machines.
 *.npz
 *.pt
 /tmp/
-
-# Exception: human-recorded demo sessions are tracked in-repo so they
-# survive macOS /tmp cleanup and travel with the codebase.
-!data/training/*.npz
