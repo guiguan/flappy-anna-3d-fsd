@@ -899,10 +899,74 @@ def evaluate_endless(weights_path="/tmp/flappy_qnet.pt", duration_s=None,
 
 
 # --- Behavior cloning -------------------------------------------------------
+def _runs_from_dones(d_arr):
+    """Walk a 1-D done flag array and yield (start, end_exclusive) index
+    pairs for each run. A run terminates at (and includes) the death frame
+    where d == True; an incomplete trailing run with no death is included."""
+    runs = []
+    start = 0
+    for i, done in enumerate(d_arr):
+        if done:
+            runs.append((start, i + 1))
+            start = i + 1
+    if start < len(d_arr):
+        runs.append((start, len(d_arr)))
+    return runs
+
+
+def _subsample_long_runs(d_arr, max_per_run):
+    """Return a sorted np.int64 array of indices to keep from a dataset,
+    capping each run at `max_per_run` evenly-spaced samples. Short runs
+    pass through untouched. Always retains the run's last frame so death
+    transitions survive subsampling.
+
+    Use case: a single 281 s recording produces ~2800 highly-correlated
+    'stable cruise' frames that drown out short, more-diverse runs in
+    the same dataset. Subsampling keeps the variety, drops the redundancy."""
+    keep = []
+    for start, end in _runs_from_dones(d_arr):
+        L = end - start
+        if max_per_run is None or L <= max_per_run:
+            keep.extend(range(start, end))
+        else:
+            stride = L / max_per_run
+            picks = sorted({start + int(i * stride) for i in range(max_per_run)})
+            picks = picks[:max_per_run - 1]
+            picks.append(end - 1)   # always keep the death frame
+            keep.extend(picks)
+    return np.array(sorted(set(keep)), dtype=np.int64)
+
+
+def _augment_batch(x, brightness_max=0.10, shift_w_max=3, shift_h_max=2):
+    """Cheap input augmentation for BC: per-sample brightness jitter +
+    per-batch integer pixel shift (zero-padded). Expects (B, C, H, W)
+    float32 tensor in [0, 1]; returns same shape, also in [0, 1].
+
+    Why this set: brightness jitter teaches invariance to subtle screen
+    lighting/contrast changes (cheap, near-free). Pixel shift artificially
+    expands the spatial state distribution — Anna's pixel position is
+    perfectly stable in stable-cruise frames, so shifting nudges the
+    network toward "the gap is at any horizontal/vertical pixel" rather
+    than memorizing a specific cruise altitude."""
+    B = x.size(0)
+    delta = (torch.rand(B, 1, 1, 1, device=x.device) - 0.5) * (2 * brightness_max)
+    x = (x + delta).clamp(0.0, 1.0)
+    sw = int(torch.randint(-shift_w_max, shift_w_max + 1, (1,)).item())
+    sh = int(torch.randint(-shift_h_max, shift_h_max + 1, (1,)).item())
+    if sw != 0 or sh != 0:
+        x = torch.roll(x, shifts=(sh, sw), dims=(-2, -1))
+        if sw > 0:   x[..., :, :sw] = 0.0
+        elif sw < 0: x[..., :, sw:] = 0.0
+        if sh > 0:   x[..., :sh, :] = 0.0
+        elif sh < 0: x[..., sh:, :] = 0.0
+    return x
+
+
 def behavior_clone(demos_path="/tmp/flappy_demos.npz",
                    weights_path="/tmp/flappy_qnet_bc.pt",
                    epochs=30, batch_size=64, lr=1e-3, val_frac=0.1,
-                   patience=0):
+                   patience=0,
+                   max_per_run=500, augment=True):
     """Supervised cross-entropy training of QNet on (state, action) pairs from
     human demos. The QNet's two output logits are interpreted as
     P(no_jump) / P(jump). Class weighting handles the strong jump-imbalance
@@ -910,7 +974,17 @@ def behavior_clone(demos_path="/tmp/flappy_demos.npz",
 
     `demos_path` accepts either a single path (str / pathlib.Path) or a
     list/tuple of paths — multiple files are concatenated into one buffer
-    so back-to-back recording sessions can all train a single BC model."""
+    so back-to-back recording sessions can all train a single BC model.
+
+    `max_per_run` (default 500) caps the contribution of any single
+    play-through. If a recording session contains a 2 819-step "mega-run"
+    it would otherwise dominate the gradient and bias BC toward stable
+    cruise — subsampling preserves diversity. Set to None to disable.
+
+    `augment` (default True) enables per-batch brightness + pixel-shift
+    augmentation on the training set only (val stays clean for honest
+    metrics). Combats overfitting to the exact pixel layout of cruise
+    states; cheap to compute."""
     import sys as _s
     _s.stdout.reconfigure(line_buffering=True)
 
@@ -926,15 +1000,27 @@ def behavior_clone(demos_path="/tmp/flappy_demos.npz",
         before = len(rb)
         rb.load(p)
         print(f"  loaded {len(rb) - before} transitions from {p}")
-    n_total = len(rb)
-    if n_total == 0:
+    n_total_raw = len(rb)
+    if n_total_raw == 0:
         raise RuntimeError(f"no demos found in any of {demos_paths}")
 
-    # Stack demos into tensors. We only need s and a; r/s2/done are unused.
     s_all = np.stack([t[0] for t in rb._buf]).astype(np.float32)
     a_all = np.array([t[1] for t in rb._buf], dtype=np.int64)
+    d_all = np.array([t[4] for t in rb._buf], dtype=bool)
 
-    # Train/val split (deterministic for reproducibility)
+    # Subsample within long runs before the train/val split so both sets
+    # see a balanced distribution.
+    if max_per_run is not None:
+        keep = _subsample_long_runs(d_all, max_per_run)
+        s_all = s_all[keep]
+        a_all = a_all[keep]
+        runs  = _runs_from_dones(d_all)
+        long_runs = sum(1 for s, e in runs if (e - s) > max_per_run)
+        print(f"  subsampled long runs (cap {max_per_run}/run, "
+              f"{long_runs}/{len(runs)} runs trimmed): "
+              f"{n_total_raw} → {len(s_all)} transitions")
+    n_total = len(s_all)
+
     rng = np.random.default_rng(0)
     perm = rng.permutation(n_total)
     n_val = int(n_total * val_frac)
@@ -946,7 +1032,8 @@ def behavior_clone(demos_path="/tmp/flappy_demos.npz",
 
     n_jumps_train = int(a_train.sum().item())
     n_train = len(a_train)
-    print(f"BC dataset: total={n_total}  train={n_train}  val={n_val}")
+    print(f"BC dataset: total={n_total}  train={n_train}  val={n_val}  "
+          f"augment={'on' if augment else 'off'}")
     print(f"  train jumps: {n_jumps_train} ({100*n_jumps_train/max(n_train,1):.1f}%)")
 
     # Class-weighted cross-entropy. Without this the network collapses to
@@ -968,7 +1055,10 @@ def behavior_clone(demos_path="/tmp/flappy_demos.npz",
         running_loss, n_batches = 0.0, 0
         for start in range(0, n_train, batch_size):
             idx = perm[start:start + batch_size]
-            logits = net(s_train[idx])
+            batch = s_train[idx]
+            if augment:
+                batch = _augment_batch(batch)
+            logits = net(batch)
             loss = F.cross_entropy(logits, a_train[idx], weight=weights)
             opt.zero_grad()
             loss.backward()
