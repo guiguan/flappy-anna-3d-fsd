@@ -10,6 +10,9 @@ venv/
 .vscode/
 .idea/
 
+# Claude Code local settings (personal — never committed by convention).
+.claude/settings.local.json
+
 # Local artifacts (model weights, replay buffers, and demo recordings).
 # Demo .npz files written under data/training/ are large (~250 MB per
 # 5-min session) and aren't committed — back them up manually if you
