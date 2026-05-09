@@ -1366,10 +1366,34 @@ def _sim_agent_step(s, action, frames=_FRAMES_PER_AGENT_STEP):
     return s
 
 
+def _project_freefall(pY, vY, tau):
+    """Project playerY tau seconds in the future under FREE FALL only
+    (no jumps). Models the same gravity + terminal-velocity clamp the
+    game uses, so the projection matches what the recorder will see if
+    no further jumps are issued."""
+    if vY <= -_MAX_FALL_SPEED:
+        return pY - _MAX_FALL_SPEED * tau
+    # Time at which passive fall hits terminal velocity (vY + g*t = -V_max)
+    t_term = (vY + _MAX_FALL_SPEED) / (-_GRAVITY)   # _GRAVITY=-8 → -_GRAVITY=8
+    if tau <= t_term:
+        return pY + vY * tau + 0.5 * _GRAVITY * tau * tau
+    pY_at_term = pY + vY * t_term + 0.5 * _GRAVITY * t_term * t_term
+    return pY_at_term - _MAX_FALL_SPEED * (tau - t_term)
+
+
 def _leaf_score(s):
     """Heuristic value of a terminal sim state. Higher = safer.
-    -inf for dead leaves; otherwise rewards proximity to the next gap
-    center and penalizes proximity to world bounds."""
+    -inf for dead leaves; otherwise rewards Anna being close to the
+    next gap's altitude *at the leaf state itself*, plus a small bonus
+    for staying away from world bounds.
+
+    NOTE: trying to project Anna's free-fall trajectory forward to the
+    obstacle (so the leaf score evaluates "where she'll arrive" rather
+    than "where she is now") regressed live play (avg life 9.8 s →
+    ~5 s). The projection assumes no further jumps after the leaf,
+    which is unrealistic — the actual policy keeps oscillating with
+    jumps. The simple "be near gap altitude now" heuristic naturally
+    encourages oscillation around the gap and is more robust."""
     if s is None:
         return -1e9
     pY, _vY, pX, obs = s
