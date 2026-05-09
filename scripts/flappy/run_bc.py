@@ -40,9 +40,15 @@ behavior_clone(
 )
 
 print("\n--- Greedy eval on BC weights (5 min, screencast) ---")
+print("    open http://127.0.0.1:8200/ in another tab to watch the agent's POV")
 # Use the endless eval for a tight estimate; prior 60s eval was too noisy
 # (only ~7-9 sample runs). 5 min gives ~25-30 runs.
+# - use_state_wedge=True: read playerY/gapY from the dev build for the viz
+# - viz_port=8200: live agent-view HTTP server (4 stacked frames, action,
+#   Q-values, episode/step counters)
 runs = evaluate_endless(weights_path=WEIGHTS,
                         duration_s=300,
                         report_every_s=30.0,
-                        use_screencast=True)
+                        use_screencast=True,
+                        use_state_wedge=True,
+                        viz_port=8200)
