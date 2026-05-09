@@ -47,10 +47,17 @@ browser-harness -c 'cdp("Emulation.clearDeviceMetricsOverride")'
   - `run_eval.py` — single 60s greedy eval
   - `run_eval_endless.py` — 5-minute endless greedy eval (screencast, no flicker)
   - `run_record_demos.py` — record human demos; saves to `/tmp/flappy_demos.npz`
+  - `run_record_demos_synth.py` — record synthetic-expert demos via the
+    wedge oracle (`window.__agentState`); saves to
+    `/tmp/flappy_demos_synth.npz` in the same format as human demos
+  - `run_bc_synth.py` — BC trained on the synthetic-expert corpus; saves
+    to `/tmp/flappy_qnet_bc_synth.pt`
 - **Tests** (`test_*.py`):
   - `test_env.py`, `test_qnet.py`, `test_replay.py` — unit smoke tests
   - `test_integration.py` — env + replay + qnet end-to-end
   - `test_train_smoke.py` — 5-episode training smoke
+  - `test_synth_expert.py` — pure-Python policy logic for the synthetic
+    expert (no browser required)
 - **Logs** committed for reference:
   - `flappy_train_log.csv` — original 100-episode cold-start
   - `flappy_train_log_continue.csv` — 300-episode continuation

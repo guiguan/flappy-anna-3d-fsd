@@ -1163,3 +1163,107 @@ def record_demos(duration_s=300, output="/tmp/flappy_demos.npz",
     if cur_run_steps:
         print(f"  (last run was incomplete: {cur_run_steps} steps)")
     return rb
+
+
+# --- Synthetic-expert demos -------------------------------------------------
+# Drives the game from window.__agentState (training-time wedge) using a
+# deterministic policy: jump iff Anna's projected playerY is below the next
+# obstacle's gapCenterY. The recorded *state* is still pixels — the network
+# is trained the same way as on human demos, so the deployed policy stays
+# pixels-only.
+
+# Default mid-altitude target when no obstacle is ahead. Sits at the world
+# vertical center between WORLD_GROUND_Y (0.5) and WORLD_CEILING_Y (15.0).
+_MID_AIR_Y = (WORLD_GROUND_Y + WORLD_CEILING_Y) / 2
+
+
+def _synthetic_expert_action(state, lookahead_s=0.08):
+    """Deterministic expert action (0=no-op, 1=jump) from window.__agentState.
+
+    Predicts playerY at `lookahead_s` ahead using current velocity only
+    (ignoring gravity — under-predicts the fall, so the policy is slightly
+    *conservative* and jumps a hair late, which is a stable equilibrium).
+    Jumps when the predicted altitude would sit below the next gap center.
+    """
+    if state is None or state.get("mode") != 1:
+        return 0
+    pY = float(state["playerY"])
+    vY = float(state.get("playerVelocityY") or 0.0)
+    pX = float(state.get("worldOffset") or 0.0)
+    obstacles = state.get("obstacles") or []
+    ahead = [o for o in obstacles if o["x"] >= pX - 0.1]
+    if ahead:
+        target = float(min(ahead, key=lambda o: o["x"])["gapCenterY"])
+    else:
+        target = _MID_AIR_Y
+    predicted_y = pY + vY * lookahead_s
+    return 1 if predicted_y < target else 0
+
+
+def record_demos_synth(target_transitions=50_000,
+                       max_duration_s=None,
+                       output="/tmp/flappy_demos_synth.npz",
+                       lookahead_s=0.08,
+                       use_screencast=True,
+                       report_every_s=15.0):
+    """Generate synthetic-expert demos by driving FlappyEnv with
+    `_synthetic_expert_action`. Records pixel transitions in the same .npz
+    format as `record_demos`, so `behavior_clone(demos_path=...)` consumes
+    them unchanged.
+
+    Stops at `target_transitions` (default 50k — toward the lower end of the
+    50k–500k range in README's Path forward), or at `max_duration_s` if set.
+    Requires the dev build with the agent wedge so window.__agentState is
+    populated; FlappyEnv(use_state_wedge=True) raises if it isn't.
+    """
+    import sys as _s
+    _s.stdout.reconfigure(line_buffering=True)
+
+    env = FlappyEnv(shaping=False,
+                    use_screencast=use_screencast,
+                    use_state_wedge=True)
+    rb  = ReplayBuffer(capacity=max(target_transitions, 100_000))
+
+    print(f"\n=== SYNTHETIC-EXPERT DEMO RECORDING ===")
+    print(f"  target transitions: {target_transitions}")
+    print(f"  lookahead_s:        {lookahead_s}")
+    print(f"  output:             {output}")
+
+    s = env.reset()
+    cur_run = 0
+    n_episodes = 0
+    last_report = time.time()
+    t_start = time.time()
+    try:
+        while len(rb) < target_transitions:
+            if max_duration_s is not None and time.time() - t_start >= max_duration_s:
+                print(f"  hit max_duration_s={max_duration_s}, stopping early")
+                break
+            a = _synthetic_expert_action(_agent_state(), lookahead_s=lookahead_s)
+            s2, r, done = env.step(a)
+            rb.push(s, a, r, s2, done)
+            cur_run += 1
+            if done:
+                n_episodes += 1
+                elapsed = time.time() - t_start
+                print(f"  [{elapsed:6.1f}s] episode {n_episodes}: "
+                      f"{cur_run} steps (~{0.1*cur_run:.1f}s)  "
+                      f"total={len(rb)}/{target_transitions}")
+                cur_run = 0
+                s = env.reset()
+            else:
+                s = s2
+            now = time.time()
+            if now - last_report >= report_every_s:
+                print(f"  [{now-t_start:6.1f}s] tuples={len(rb)}  "
+                      f"episodes={n_episodes}  current_run={cur_run}")
+                last_report = now
+    except KeyboardInterrupt:
+        print("\n  interrupted")
+
+    rb.save(output)
+    print(f"\n=== RECORDING DONE ===")
+    print(f"  saved {len(rb)} transitions to {output}")
+    print(f"  episodes:  {n_episodes}")
+    print(f"  elapsed:   {time.time()-t_start:.1f}s")
+    return rb
