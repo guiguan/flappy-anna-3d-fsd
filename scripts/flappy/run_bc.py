@@ -12,12 +12,25 @@ for _d in _candidates:
         sys.path.insert(0, str(_d))
         break
 
-from flappy_dqn import behavior_clone, evaluate_endless
+from flappy_dqn import behavior_clone, evaluate_endless, list_demo_paths
 
 WEIGHTS = "/tmp/flappy_qnet_bc.pt"
 
+# Train on every recorded session under data/training/. Each new run of
+# run_record_demos.py adds another timestamped .npz; this picks up all of
+# them and concatenates into a single training set.
+DEMOS = list_demo_paths()
+if not DEMOS:
+    raise SystemExit(
+        "no demo recordings found in data/training/. "
+        "Record some with run_record_demos.py first."
+    )
+print(f"BC: training on {len(DEMOS)} session(s):")
+for p in DEMOS:
+    print(f"  {p}")
+
 behavior_clone(
-    demos_path="/tmp/flappy_demos.npz",
+    demos_path=DEMOS,
     weights_path=WEIGHTS,
     epochs=200,         # ceiling — early stopping will end it sooner
     batch_size=64,

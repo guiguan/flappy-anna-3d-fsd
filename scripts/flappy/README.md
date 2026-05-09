@@ -76,18 +76,21 @@ browser-harness -c "$(cat scripts/flappy/run_eval_endless.py)"
 browser-harness -c "$(cat scripts/flappy/run_record_demos.py)"
 ```
 
-## Artifact paths (live in `/tmp`, not the repo)
+## Artifact paths
 
-These are large/binary or rapidly-changing and intentionally not committed:
+Most run-time artifacts (weights, replays, eval traces) are large/binary
+and live in `/tmp` — they're not committed. The exception is human demo
+recordings, which are tracked under `data/training/` so they survive
+macOS `/tmp` cleanup and travel with the repo.
 
 | path | written by | what |
 |---|---|---|
+| `<repo>/data/training/flappy_demos_<YYYYMMDD>_<HHMMSS>.npz` | `record_demos()` | human-played transitions, one auto-suffixed file per session, **tracked in git** |
 | `/tmp/flappy_qnet.pt` | `train()` | current weights (~900 KB) |
 | `/tmp/flappy_qnet_best.pt` | `run_train_safe.py` | best-avg-life weights, restored on regression-stop |
 | `/tmp/flappy_qnet_round{N}.pt` | `run_train_safe.py` | per-round snapshot |
 | `/tmp/flappy_replay.npz` | `train(replay_path=…)` | 10 k–20 k transitions, uint8 states (~565 MB / ~1.1 GB) |
 | `/tmp/flappy_opt.pt` | `train(optimizer_path=…)` | Adam moments |
-| `/tmp/flappy_demos.npz` | `record_demos()` | human-played transitions |
 | `/tmp/flappy_*log*.csv` | `train()` | per-episode metrics |
 | `/tmp/flappy_*eval*.txt` | `evaluate()` | greedy rollout traces |
 

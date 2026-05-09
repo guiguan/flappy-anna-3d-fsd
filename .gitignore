@@ -10,8 +10,13 @@ venv/
 .vscode/
 .idea/
 
-# Local artifacts (these live in /tmp during runs; only the committed
-# scripts/flappy/*.csv and *.txt are kept as historical reference).
+# Local artifacts (model weights and most replay/eval .npz live in /tmp
+# during runs; only the committed scripts/flappy/*.csv and *.txt are kept
+# as historical reference).
 *.npz
 *.pt
 /tmp/
+
+# Exception: human-recorded demo sessions are tracked in-repo so they
+# survive macOS /tmp cleanup and travel with the codebase.
+!data/training/*.npz

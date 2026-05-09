@@ -906,15 +906,29 @@ def behavior_clone(demos_path="/tmp/flappy_demos.npz",
     """Supervised cross-entropy training of QNet on (state, action) pairs from
     human demos. The QNet's two output logits are interpreted as
     P(no_jump) / P(jump). Class weighting handles the strong jump-imbalance
-    (~5% of frames are jumps in our demos)."""
+    (~5% of frames are jumps in our demos).
+
+    `demos_path` accepts either a single path (str / pathlib.Path) or a
+    list/tuple of paths — multiple files are concatenated into one buffer
+    so back-to-back recording sessions can all train a single BC model."""
     import sys as _s
     _s.stdout.reconfigure(line_buffering=True)
 
-    rb = ReplayBuffer(capacity=200_000)
-    rb.load(demos_path)
+    if isinstance(demos_path, (list, tuple)):
+        demos_paths = [str(p) for p in demos_path]
+    else:
+        demos_paths = [str(demos_path)]
+    if not demos_paths:
+        raise RuntimeError("behavior_clone: empty demos_path list")
+
+    rb = ReplayBuffer(capacity=1_000_000)
+    for p in demos_paths:
+        before = len(rb)
+        rb.load(p)
+        print(f"  loaded {len(rb) - before} transitions from {p}")
     n_total = len(rb)
     if n_total == 0:
-        raise RuntimeError(f"no demos found in {demos_path}")
+        raise RuntimeError(f"no demos found in any of {demos_paths}")
 
     # Stack demos into tensors. We only need s and a; r/s2/done are unused.
     s_all = np.stack([t[0] for t in rb._buf]).astype(np.float32)
@@ -1012,18 +1026,39 @@ def behavior_clone(demos_path="/tmp/flappy_demos.npz",
 
 
 # --- Human demo recording ---------------------------------------------------
-def record_demos(duration_s=300, output="/tmp/flappy_demos.npz",
-                 every_nth_frame=6):
+# Repo-tracked location for human demos. Each session writes its own
+# auto-suffixed file so back-to-back recordings don't overwrite each other,
+# and the .npz files are negated in .gitignore so they travel with the
+# repo (surviving /tmp cleanup).
+_DEMO_DIR = pathlib.Path(__file__).resolve().parents[2] / "data" / "training"
+
+
+def list_demo_paths():
+    """Return sorted absolute paths of all human-recorded demo .npz files
+    under data/training/. Empty list if none have been recorded yet.
+    Sorted lexicographically, which (because the filenames embed
+    YYYYMMDD_HHMMSS) is also chronological order."""
+    if not _DEMO_DIR.exists():
+        return []
+    return sorted(str(p) for p in _DEMO_DIR.glob("flappy_demos_*.npz"))
+
+
+def record_demos(duration_s=300, output=None, every_nth_frame=6):
     """Capture human gameplay as (s, a, r, s2, done) transitions for use as
     DQfD-style demonstrations. The user plays the game in their browser; we
     sit in a 10Hz loop, label each frame with 'did the user press in the
     previous 100ms?', and detect deaths via the existing console.warn hook.
-    Saves to `output` in the same .npz format as ReplayBuffer.save."""
-    # Force line-buffered stdout so the user actually sees status updates as
-    # they happen (Python uses block-buffering when stdout is redirected to
-    # a file via `>`).
+    Saves to `output` in the same .npz format as ReplayBuffer.save.
+
+    If `output` is None (the default), saves to
+    <repo>/data/training/flappy_demos_<YYYYMMDD>_<HHMMSS>.npz so each
+    session lives in its own committed file."""
     import sys as _s
     _s.stdout.reconfigure(line_buffering=True)
+
+    if output is None:
+        _DEMO_DIR.mkdir(parents=True, exist_ok=True)
+        output = str(_DEMO_DIR / f"flappy_demos_{time.strftime('%Y%m%d_%H%M%S')}.npz")
 
     _install_warn_hook()
 
@@ -1053,6 +1088,7 @@ def record_demos(duration_s=300, output="/tmp/flappy_demos.npz",
     _latest_new_death()
 
     print(f"\n=== DEMO RECORDING — play the game! ({duration_s}s) ===")
+    print(f"  output: {output}")
     print("Use Space, click, or tap to flap. After dying, click/tap to restart.")
     print(f"Frames will be sampled at ~{60//every_nth_frame} Hz.")
     print("\n!! SWITCH TO YOUR CHROME WINDOW NOW. !!")

@@ -17,6 +17,7 @@ for _d in _candidates:
 
 from flappy_dqn import record_demos
 
+# output=None → /tmp/flappy_demos_<YYYYMMDD>_<HHMMSS>.npz (per-session file
+# so back-to-back runs don't overwrite each other).
 record_demos(duration_s=300,                       # 5 minutes
-             output="/tmp/flappy_demos.npz",
              every_nth_frame=6)                    # ~10 Hz capture
