@@ -15,8 +15,11 @@ from flappy_dqn import (
     _synthetic_expert_action,
     _sim_frame, _sim_agent_step, _leaf_score, _tree_score,
     _GRAVITY, _JUMP_VELOCITY, _MAX_FALL_SPEED, _SCROLL_SPEED,
-    _CEILING_Y, _GROUND_Y, _DT_FRAME, _Y_GAP_TOP, _Y_GAP_BOT,
+    _CEILING_Y, _GROUND_Y, _DT_FRAME,
+    _Y_GAP_TOP_BASE, _Y_GAP_BOT_BASE,
 )
+_Y_GAP_TOP = _Y_GAP_TOP_BASE   # tests use upright-Anna margins (vY=0)
+_Y_GAP_BOT = _Y_GAP_BOT_BASE
 
 # --- _sim_frame: physics correctness ----------------------------------------
 # Free-fall: vY decreases by GRAVITY*dt; pY shifts by vY*dt.

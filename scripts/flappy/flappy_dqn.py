@@ -1322,12 +1322,23 @@ _FRAMES_PER_AGENT_STEP = 6
 # Player AABB (capsule + head + cap + wings, conservative): ~0.95 above center,
 # ~0.65 below, ~0.65 each side. Also shrunk by 0.1.
 # Effective safe zone (when worldOffset is within X-overlap of a pillar):
-#   gapCenterY - _Y_GAP_BOT  <  playerY  <  gapCenterY + _Y_GAP_TOP
-# Margins are intentionally a hair tighter than the pure AABB calc to absorb
-# the playerRotation ∝ vY tilt that grows the rotated AABB by ~0.1 at vY=±5.
-_X_OVERLAP_DIST = 1.05    # |worldOffset - pillar.x| below this → overlapping
-_Y_GAP_TOP      = 1.65    # max playerY - gapCenterY before clipping top
-_Y_GAP_BOT      = 1.95    # max gapCenterY - playerY before clipping bottom
+#   gapCenterY - _y_gap_bot(vY)  <  playerY  <  gapCenterY + _y_gap_top(vY)
+# At |vY|=MAX_FALL_SPEED (=5) the game rotates Anna by ±π/6 (=30°), and a
+# rotated 1.6×1.3 AABB grows in y by ~0.1 vs upright — the safe zone in
+# the simulator therefore shrinks by ~_ROTATION_GROWTH * |vY|/MAX_FALL_SPEED
+# so the search rejects trajectories that would clip in the live game.
+_X_OVERLAP_DIST   = 1.05   # |worldOffset - pillar.x| below this → overlapping
+_Y_GAP_TOP_BASE   = 1.65   # upright max playerY - gapCenterY before clipping top
+_Y_GAP_BOT_BASE   = 1.95   # upright max gapCenterY - playerY before clipping bottom
+_ROTATION_GROWTH  = 0.10   # extra Y half-extent at terminal vY
+
+
+def _y_gap_top(vY):
+    return _Y_GAP_TOP_BASE - _ROTATION_GROWTH * abs(vY) / _MAX_FALL_SPEED
+
+
+def _y_gap_bot(vY):
+    return _Y_GAP_BOT_BASE - _ROTATION_GROWTH * abs(vY) / _MAX_FALL_SPEED
 
 # Default expert tree-search depth. 8 agent steps ≈ 0.8 s lookahead at 10 Hz.
 # Each call evaluates 2^D leaves; D=8 → ~1 ms per decision in pure Python.
@@ -1348,10 +1359,13 @@ def _sim_frame(s, jump):
     pX += _SCROLL_SPEED * _DT_FRAME
     if pY > _CEILING_Y or pY < _GROUND_Y:
         return None
-    for ox, gY in obs:
-        if -_X_OVERLAP_DIST < (pX - ox) < _X_OVERLAP_DIST:
-            if pY > gY + _Y_GAP_TOP or pY < gY - _Y_GAP_BOT:
-                return None
+    if obs:
+        top_margin = _y_gap_top(vY)
+        bot_margin = _y_gap_bot(vY)
+        for ox, gY in obs:
+            if -_X_OVERLAP_DIST < (pX - ox) < _X_OVERLAP_DIST:
+                if pY > gY + top_margin or pY < gY - bot_margin:
+                    return None
     return (pY, vY, pX, obs)
 
 
