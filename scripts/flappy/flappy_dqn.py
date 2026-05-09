@@ -1293,43 +1293,136 @@ def record_demos(duration_s=300, output=None, every_nth_frame=6):
 
 # --- Synthetic-expert demos -------------------------------------------------
 # Drives the game from window.__agentState (training-time wedge) using a
-# deterministic policy: jump iff Anna's projected playerY is below the next
-# obstacle's gapCenterY. The recorded *state* is still pixels — the network
-# is trained the same way as on human demos, so the deployed policy stays
-# pixels-only.
+# forward-simulation policy that mirrors the game's physics (constants
+# read from /Users/guiguan/Documents/Projects/flappy-anna-3d/src/
+# constants.ts). At each agent decision point we run a depth-limited tree
+# search over the next D actions (jump / no-jump each), scoring leaves by
+# distance to the upcoming gap and margin from world bounds. The action
+# whose subtree contains the best leaf is picked. The recorded *state* is
+# still pixels — the network is trained the same way as on human demos,
+# so the deployed policy stays pixels-only.
 
-# Default mid-altitude target when no obstacle is ahead. Sits at the world
-# vertical center between WORLD_GROUND_Y (0.5) and WORLD_CEILING_Y (15.0).
-_MID_AIR_Y = (WORLD_GROUND_Y + WORLD_CEILING_Y) / 2
+# --- Game physics constants (per-second; convert to per-frame with dt=1/60) -
+_GRAVITY        = -8.0
+_JUMP_VELOCITY  =  5.0
+_MAX_FALL_SPEED =  5.0
+_SCROLL_SPEED   =  3.0
+_CEILING_Y      = 15.0
+_GROUND_Y       =  0.5
+_DT_FRAME       = 1.0 / 60.0
+# An agent decision spans ~6 game frames at the recorder's ~10 Hz cadence.
+# The space-press is a rising edge — only the first frame of the step
+# registers as a jump (matches InputManager.jumpStarted semantics).
+_FRAMES_PER_AGENT_STEP = 6
+
+# --- Collision geometry (from ObstacleSpawner.ts + main.ts player meshes) ---
+# Pillar bodies span gapCenterY ± [PILLAR_HALF_HEIGHT, PILLAR_HALF_HEIGHT + GAP/2]
+# i.e. top pillar's bottom edge sits at gapCenterY + GAP/2 = gapCenterY + 2.5,
+# bottom pillar's top edge at gapCenterY - 2.5. Both AABBs are shrunk by 0.1.
+# Player AABB (capsule + head + cap + wings, conservative): ~0.95 above center,
+# ~0.65 below, ~0.65 each side. Also shrunk by 0.1.
+# Effective safe zone (when worldOffset is within X-overlap of a pillar):
+#   gapCenterY - _Y_GAP_BOT  <  playerY  <  gapCenterY + _Y_GAP_TOP
+# Margins are intentionally a hair tighter than the pure AABB calc to absorb
+# the playerRotation ∝ vY tilt that grows the rotated AABB by ~0.1 at vY=±5.
+_X_OVERLAP_DIST = 1.05    # |worldOffset - pillar.x| below this → overlapping
+_Y_GAP_TOP      = 1.65    # max playerY - gapCenterY before clipping top
+_Y_GAP_BOT      = 1.95    # max gapCenterY - playerY before clipping bottom
+
+# Default expert tree-search depth. 8 agent steps ≈ 0.8 s lookahead at 10 Hz.
+# Each call evaluates 2^D leaves; D=8 → ~1 ms per decision in pure Python.
+_EXPERT_TREE_DEPTH = 8
 
 
-def _synthetic_expert_action(state, lookahead_s=0.08):
-    """Deterministic expert action (0=no-op, 1=jump) from window.__agentState.
+def _sim_frame(s, jump):
+    """Apply one 60 Hz game-frame to a sim state. Returns the new state, or
+    None if Anna died this frame (out of bounds or pillar AABB collision).
+    `s` is a 4-tuple (playerY, vY, worldOffset, obstacles_tuple)."""
+    pY, vY, pX, obs = s
+    if jump:
+        vY = _JUMP_VELOCITY
+    vY += _GRAVITY * _DT_FRAME
+    if vY > _MAX_FALL_SPEED:    vY = _MAX_FALL_SPEED
+    elif vY < -_MAX_FALL_SPEED: vY = -_MAX_FALL_SPEED
+    pY += vY * _DT_FRAME
+    pX += _SCROLL_SPEED * _DT_FRAME
+    if pY > _CEILING_Y or pY < _GROUND_Y:
+        return None
+    for ox, gY in obs:
+        if -_X_OVERLAP_DIST < (pX - ox) < _X_OVERLAP_DIST:
+            if pY > gY + _Y_GAP_TOP or pY < gY - _Y_GAP_BOT:
+                return None
+    return (pY, vY, pX, obs)
 
-    Predicts playerY at `lookahead_s` ahead using current velocity only
-    (ignoring gravity — under-predicts the fall, so the policy is slightly
-    *conservative* and jumps a hair late, which is a stable equilibrium).
-    Jumps when the predicted altitude would sit below the next gap center.
-    """
+
+def _sim_agent_step(s, action, frames=_FRAMES_PER_AGENT_STEP):
+    """Simulate one agent decision. The agent's choice (0/1) translates to
+    a single rising-edge jump on the first game frame; the remaining frames
+    proceed with no-input. Returns the post-step sim state, or None on death."""
+    for f in range(frames):
+        s = _sim_frame(s, jump=(bool(action) and f == 0))
+        if s is None:
+            return None
+    return s
+
+
+def _leaf_score(s):
+    """Heuristic value of a terminal sim state. Higher = safer.
+    -inf for dead leaves; otherwise rewards proximity to the next gap
+    center and penalizes proximity to world bounds."""
+    if s is None:
+        return -1e9
+    pY, _vY, pX, obs = s
+    bound_margin = min(_CEILING_Y - pY, pY - _GROUND_Y)
+    next_gap = None
+    for ox, gY in obs:
+        if ox > pX and (next_gap is None or ox < next_gap[0]):
+            next_gap = (ox, gY)
+    if next_gap is None:
+        return bound_margin * 0.1
+    return bound_margin * 0.1 - abs(pY - next_gap[1])
+
+
+def _tree_score(s, depth):
+    """Best leaf score reachable from `s` in `depth` more agent decisions."""
+    if s is None:
+        return -1e9
+    if depth == 0:
+        return _leaf_score(s)
+    sj = _sim_agent_step(s, 1)
+    sn = _sim_agent_step(s, 0)
+    return max(_tree_score(sj, depth - 1), _tree_score(sn, depth - 1))
+
+
+def _synthetic_expert_action(state, depth=_EXPERT_TREE_DEPTH):
+    """Forward-simulation expert action (0=no-op, 1=jump). Reads
+    window.__agentState fields (playerY, playerVelocityY, worldOffset,
+    obstacles) and runs depth-limited tree search over future jump/no-jump
+    sequences. Picks the action whose subtree maximizes the leaf
+    heuristic (gap-proximity + bound-margin); deterministic, ties go to
+    no-jump (Anna only jumps when it's strictly better).
+
+    `depth` defaults to 8 (~0.8 s lookahead, 256 leaves, ~1 ms/call)."""
     if state is None or state.get("mode") != 1:
         return 0
-    pY = float(state["playerY"])
-    vY = float(state.get("playerVelocityY") or 0.0)
-    pX = float(state.get("worldOffset") or 0.0)
-    obstacles = state.get("obstacles") or []
-    ahead = [o for o in obstacles if o["x"] >= pX - 0.1]
-    if ahead:
-        target = float(min(ahead, key=lambda o: o["x"])["gapCenterY"])
-    else:
-        target = _MID_AIR_Y
-    predicted_y = pY + vY * lookahead_s
-    return 1 if predicted_y < target else 0
+    s = (
+        float(state["playerY"]),
+        float(state.get("playerVelocityY") or 0.0),
+        float(state.get("worldOffset") or 0.0),
+        tuple((float(o["x"]), float(o["gapCenterY"]))
+              for o in (state.get("obstacles") or [])),
+    )
+    sj = _sim_agent_step(s, 1)
+    sn = _sim_agent_step(s, 0)
+    score_j = _tree_score(sj, depth - 1)
+    score_n = _tree_score(sn, depth - 1)
+    return 1 if score_j > score_n else 0
 
 
 def record_demos_synth(target_transitions=50_000,
                        max_duration_s=None,
                        output="/tmp/flappy_demos_synth.npz",
-                       lookahead_s=0.08,
+                       expert_depth=_EXPERT_TREE_DEPTH,
                        use_screencast=True,
                        report_every_s=15.0):
     """Generate synthetic-expert demos by driving FlappyEnv with
@@ -1341,6 +1434,10 @@ def record_demos_synth(target_transitions=50_000,
     50k–500k range in README's Path forward), or at `max_duration_s` if set.
     Requires the dev build with the agent wedge so window.__agentState is
     populated; FlappyEnv(use_state_wedge=True) raises if it isn't.
+
+    `expert_depth` controls the forward-simulation tree-search depth (each
+    step branches on jump/no-jump, so 2^depth leaves per call). Default 8
+    is ~0.8 s lookahead and ~1 ms/decision.
     """
     import sys as _s
     _s.stdout.reconfigure(line_buffering=True)
@@ -1352,7 +1449,7 @@ def record_demos_synth(target_transitions=50_000,
 
     print(f"\n=== SYNTHETIC-EXPERT DEMO RECORDING ===")
     print(f"  target transitions: {target_transitions}")
-    print(f"  lookahead_s:        {lookahead_s}")
+    print(f"  expert_depth:       {expert_depth}")
     print(f"  output:             {output}")
 
     s = env.reset()
@@ -1365,7 +1462,7 @@ def record_demos_synth(target_transitions=50_000,
             if max_duration_s is not None and time.time() - t_start >= max_duration_s:
                 print(f"  hit max_duration_s={max_duration_s}, stopping early")
                 break
-            a = _synthetic_expert_action(_agent_state(), lookahead_s=lookahead_s)
+            a = _synthetic_expert_action(_agent_state(), depth=expert_depth)
             s2, r, done = env.step(a)
             rb.push(s, a, r, s2, done)
             cur_run += 1

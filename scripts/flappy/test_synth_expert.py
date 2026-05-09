@@ -1,6 +1,5 @@
-"""Unit test for _synthetic_expert_action — pure-Python policy logic, no
-browser required. Run with plain `python` (or `uv run python`); does NOT
-need browser-harness.
+"""Unit tests for the forward-simulation synthetic expert and its physics
+helpers. Pure-Python; no browser required.
 """
 import sys, pathlib
 _here = pathlib.Path(globals().get("__file__", "<exec>"))
@@ -12,63 +11,151 @@ for _d in _candidates:
         sys.path.insert(0, str(_d))
         break
 
-from flappy_dqn import _synthetic_expert_action, _MID_AIR_Y
+from flappy_dqn import (
+    _synthetic_expert_action,
+    _sim_frame, _sim_agent_step, _leaf_score, _tree_score,
+    _GRAVITY, _JUMP_VELOCITY, _MAX_FALL_SPEED, _SCROLL_SPEED,
+    _CEILING_Y, _GROUND_Y, _DT_FRAME, _Y_GAP_TOP, _Y_GAP_BOT,
+)
 
-# 1. None / non-GAME modes → no jump.
+# --- _sim_frame: physics correctness ----------------------------------------
+# Free-fall: vY decreases by GRAVITY*dt; pY shifts by vY*dt.
+s = (5.0, 0.0, 0.0, ())
+s2 = _sim_frame(s, jump=False)
+assert s2 is not None
+expected_vY = 0.0 + _GRAVITY * _DT_FRAME
+expected_pY = 5.0 + expected_vY * _DT_FRAME
+assert abs(s2[1] - expected_vY) < 1e-9
+assert abs(s2[0] - expected_pY) < 1e-9
+
+# Jump sets vY to JUMP_VELOCITY, then gravity is applied this same frame.
+s3 = _sim_frame((5.0, -3.0, 0.0, ()), jump=True)
+assert s3 is not None
+assert abs(s3[1] - (_JUMP_VELOCITY + _GRAVITY * _DT_FRAME)) < 1e-9
+
+# Terminal velocity clamps the fall.
+s4 = _sim_frame((5.0, -_MAX_FALL_SPEED, 0.0, ()), jump=False)
+assert s4 is not None
+assert s4[1] == -_MAX_FALL_SPEED
+
+# Bounds death — above ceiling.
+s5 = _sim_frame((_CEILING_Y - 0.001, _MAX_FALL_SPEED, 0.0, ()), jump=False)
+assert s5 is None, "should die when crossing ceiling"
+
+# Bounds death — below ground (passive fall through ground).
+s6 = _sim_frame((_GROUND_Y + 0.001, -_MAX_FALL_SPEED, 0.0, ()), jump=False)
+assert s6 is None, "should die when crossing ground"
+
+# Pillar collision: Anna in X-overlap with a pillar but well outside the gap.
+gap_y = 5.0
+obs = ((10.0, gap_y),)
+# Anna right at pillar X, at gap center → safe.
+assert _sim_frame((gap_y, 0.0, 10.0, obs), jump=False) is not None
+# Anna at pillar X, well above the gap → death (top pillar).
+assert _sim_frame((gap_y + _Y_GAP_TOP + 0.5, 0.0, 10.0, obs), jump=False) is None
+# Anna at pillar X, well below the gap → death (bottom pillar).
+assert _sim_frame((gap_y - _Y_GAP_BOT - 0.5, 0.0, 10.0, obs), jump=False) is None
+
+# Pillar far in X has no effect (Anna mid-air, pillar 30 units ahead).
+assert _sim_frame((5.0, 0.0, 10.0, ((40.0, 1.0),)), jump=False) is not None
+
+# --- _sim_agent_step: jump fires only on first frame ------------------------
+# Free fall over 6 frames, no jump.
+s = (5.0, 0.0, 0.0, ())
+s_after = _sim_agent_step(s, action=0)
+assert s_after is not None
+assert s_after[1] < 0.0, "should be falling after 6 frames of no jump"
+
+# Jump action: first frame jumps; subsequent 5 frames do not. Net effect is
+# vY ~= JUMP_VELOCITY + 6*GRAVITY*dt (the jump set then 6 gravity ticks).
+s_jump = _sim_agent_step((5.0, 0.0, 0.0, ()), action=1)
+assert s_jump is not None
+expected_vY = _JUMP_VELOCITY + 6 * _GRAVITY * _DT_FRAME
+assert abs(s_jump[1] - expected_vY) < 1e-9, f"got vY={s_jump[1]}, expected {expected_vY}"
+# A second jump command shouldn't compound: each agent step is one rising edge.
+
+# Death mid-step terminates early (None propagates).
+s_dead = _sim_agent_step((_GROUND_Y + 0.01, -_MAX_FALL_SPEED, 0.0, ()), action=0)
+assert s_dead is None
+
+# --- _leaf_score: prefers gap proximity, penalizes bound proximity -----------
+# Closer to gap center → higher score.
+s_near = (5.0, 0.0, 5.0, ((10.0, 5.0),))
+s_far  = (1.0, 0.0, 5.0, ((10.0, 5.0),))
+assert _leaf_score(s_near) > _leaf_score(s_far)
+
+# Dead state → very negative.
+assert _leaf_score(None) < -1e8
+
+# --- _synthetic_expert_action: smoke checks ---------------------------------
+# Mode gating: non-GAME modes return 0.
 assert _synthetic_expert_action(None) == 0
-assert _synthetic_expert_action({"mode": 0, "playerY": 1.0, "playerVelocityY": 0,
-                                 "worldOffset": 0, "obstacles": []}) == 0
-assert _synthetic_expert_action({"mode": 2, "playerY": 1.0, "playerVelocityY": 0,
-                                 "worldOffset": 0, "obstacles": []}) == 0
-
-# 2. No obstacles ahead → target is mid-altitude (~7.75).
-#    Anna far below mid-air with zero velocity → jump.
-assert _synthetic_expert_action({"mode": 1, "playerY": 1.0, "playerVelocityY": 0,
-                                 "worldOffset": 0, "obstacles": []}) == 1
-#    Anna near ceiling with zero velocity → no jump.
-assert _synthetic_expert_action({"mode": 1, "playerY": _MID_AIR_Y + 1.0,
+assert _synthetic_expert_action({"mode": 0, "playerY": 1.0,
                                  "playerVelocityY": 0,
-                                 "worldOffset": 0, "obstacles": []}) == 0
+                                 "worldOffset": 0,
+                                 "obstacles": []}) == 0
+assert _synthetic_expert_action({"mode": 2, "playerY": 1.0,
+                                 "playerVelocityY": 0,
+                                 "worldOffset": 0,
+                                 "obstacles": []}) == 0
 
-# 3. Obstacle ahead → target is its gapCenterY.
-state = {"mode": 1, "playerY": 5.0, "playerVelocityY": 0.0,
-         "worldOffset": 10.0,
-         "obstacles": [{"x": 15.0, "gapCenterY": 8.0},
-                       {"x": 25.0, "gapCenterY": 3.0}]}
-#    Anna at 5 < gap at 8 → jump.
+# Anna near the ground with downward velocity should jump (any other choice
+# leads to bounds death within the search horizon).
+state = {"mode": 1, "playerY": _GROUND_Y + 0.3, "playerVelocityY": -3.0,
+         "worldOffset": 0.0, "obstacles": []}
 assert _synthetic_expert_action(state) == 1
 
-state["playerY"] = 9.0
-#    Anna at 9 > gap at 8 → no jump.
+# Anna near the ceiling moving up should NOT jump (jumping forces vY=+5,
+# crossing ceiling within the next agent step).
+state = {"mode": 1, "playerY": _CEILING_Y - 0.5, "playerVelocityY": 4.0,
+         "worldOffset": 0.0, "obstacles": []}
 assert _synthetic_expert_action(state) == 0
 
-# 4. Lookahead behavior: same playerY, but downward velocity tips into "jump".
-state["playerY"] = 8.05
-state["playerVelocityY"] = 0.0
-#    8.05 > 8.0 → no jump.
-assert _synthetic_expert_action(state, lookahead_s=0.08) == 0
-state["playerVelocityY"] = -2.0
-#    predicted = 8.05 + (-2.0)*0.08 = 7.89 < 8.0 → jump.
-assert _synthetic_expert_action(state, lookahead_s=0.08) == 1
+# --- Integration: expert keeps Anna alive in a closed-loop sim -------------
+# Hand-rolled tracking simulation: spawn obstacles like the real game
+# (interval 8.0, first at x=12, deterministic gap centers), step physics,
+# query the expert each agent step, assert Anna survives N agent steps.
+def _gap_seq(seed=0):
+    """Deterministic gap centers in [2, 8] (matching the game's 2 + rand*6)."""
+    import random
+    r = random.Random(seed)
+    return [2.0 + r.random() * 6.0 for _ in range(40)]
 
-# 5. Obstacle just behind Anna (within 0.1 grace) is still considered "ahead".
-state = {"mode": 1, "playerY": 1.0, "playerVelocityY": 0.0,
-         "worldOffset": 10.0,
-         "obstacles": [{"x": 9.95, "gapCenterY": 12.0},   # within grace
-                       {"x": 25.0, "gapCenterY": 1.0}]}
-#    Closest "ahead" is x=9.95 with gap at 12; Anna at 1 → jump.
-assert _synthetic_expert_action(state) == 1
 
-# 6. Picks NEAREST obstacle ahead, not the first in the list.
-state = {"mode": 1, "playerY": 5.0, "playerVelocityY": 0.0,
-         "worldOffset": 10.0,
-         "obstacles": [{"x": 30.0, "gapCenterY": 3.0},    # far, low
-                       {"x": 12.0, "gapCenterY": 9.0}]}   # near, high
-#    Nearest is x=12 with gap at 9; Anna at 5 → jump (uses the nearer one).
-assert _synthetic_expert_action(state) == 1
+def _expert_loop_alive_steps(seed=0, n_steps=100, depth=8):
+    obstacles = []
+    gap_seq = _gap_seq(seed)
+    pY, vY, pX = 5.0, _JUMP_VELOCITY, 0.0
+    spawn_counter = 0
+    for step in range(n_steps):
+        # Spawn obstacles that have come within 80 units (matching game's
+        # spawn-deep-in-fog logic). Then prune those past worldOffset+1.5
+        # so we don't ask the expert about pillars Anna already cleared.
+        while True:
+            spawn_x = 12.0 + spawn_counter * 8.0
+            if spawn_x - pX > 80:
+                break
+            obstacles.append((spawn_x, gap_seq[spawn_counter]))
+            spawn_counter += 1
+        active = [(ox, gY) for ox, gY in obstacles if ox > pX - 1.5]
+        state = {
+            "mode": 1, "playerY": pY, "playerVelocityY": vY,
+            "worldOffset": pX, "obstacles": [{"x": ox, "gapCenterY": gY}
+                                              for ox, gY in active],
+        }
+        action = _synthetic_expert_action(state, depth=depth)
+        s = _sim_agent_step((pY, vY, pX, tuple(active)), action)
+        if s is None:
+            return step
+        pY, vY, pX, _ = s
+    return n_steps
 
-# 7. Missing optional fields tolerated.
-assert _synthetic_expert_action({"mode": 1, "playerY": 1.0}) == 1   # no vel/obs/pX
-assert _synthetic_expert_action({"mode": 1, "playerY": 14.0}) == 0
+
+# Run a few seeds. Expert should easily survive 100+ agent steps (~10 s
+# = ~3-4 obstacles) on most seeds. We assert >= 80 to leave room for the
+# rare unlucky gap sequence the heuristic can't recover from.
+for seed in (0, 1, 2, 7, 42):
+    alive = _expert_loop_alive_steps(seed=seed, n_steps=120, depth=8)
+    assert alive >= 80, f"seed={seed}: expert died at step {alive}/120"
 
 print("SYNTH EXPERT POLICY OK")
