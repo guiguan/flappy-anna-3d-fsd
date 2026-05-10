@@ -39,6 +39,7 @@ record_demos_synth(
     target_transitions=50_000,
     expert_depth=8,
     use_screencast=True,
+    viz_port=8200,                            # http://127.0.0.1:8200/ shows live training health
     online_bc_weights=OUT_WEIGHTS,
     online_bc_init_weights=INIT_WEIGHTS,
     online_bc_lr=1e-4,                        # smaller than offline BC's 1e-3 — we're refining

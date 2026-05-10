@@ -582,7 +582,12 @@ class _AgentVizServer:
         self.port = port
         self._latest = {"frames": None, "action": None, "q0": None, "q1": None,
                         "episode": None, "step": None, "epsilon": None,
-                        "reward": None, "ret": None, "playerY": None, "gapY": None}
+                        "reward": None, "ret": None, "playerY": None, "gapY": None,
+                        # Online BC / DAgger training metrics (None when not training).
+                        "bc_step": None, "bc_train_loss": None,
+                        "bc_val_loss": None, "bc_val_acc": None,
+                        "bc_val_jR": None, "bc_val_jP": None,
+                        "bc_status": None, "bc_beta": None}
         self._lock = threading.Lock()
         self._server = None
         self._thread = None
@@ -617,7 +622,10 @@ class _AgentVizServer:
 
     def update(self, frame_stack=None, action=None, q_values=None,
                episode=None, step=None, epsilon=None, reward=None, ret=None,
-               playerY=None, gapY=None):
+               playerY=None, gapY=None,
+               bc_step=None, bc_train_loss=None, bc_val_loss=None,
+               bc_val_acc=None, bc_val_jR=None, bc_val_jP=None,
+               bc_status=None, bc_beta=None):
         """Push latest data. frame_stack: (4, 84, 84) float32 in [0,1].
         q_values: tensor or array of shape (2,)."""
         upd = {}
@@ -641,9 +649,26 @@ class _AgentVizServer:
             upd["q1"] = float(qv[1])
         for k, v in [("episode", episode), ("step", step),
                      ("epsilon", epsilon), ("reward", reward),
-                     ("ret", ret), ("playerY", playerY), ("gapY", gapY)]:
+                     ("ret", ret), ("playerY", playerY), ("gapY", gapY),
+                     ("bc_step", bc_step),
+                     ("bc_train_loss", bc_train_loss),
+                     ("bc_val_loss", bc_val_loss),
+                     ("bc_val_acc", bc_val_acc),
+                     ("bc_val_jR", bc_val_jR),
+                     ("bc_val_jP", bc_val_jP),
+                     ("bc_beta", bc_beta)]:
             if v is not None:
-                upd[k] = float(v) if isinstance(v, (int, float, np.floating)) else v
+                # NaN floats stringify as "NaN" which JSON.parse rejects;
+                # surface them as null instead.
+                import math
+                if isinstance(v, float) and math.isnan(v):
+                    upd[k] = None
+                elif isinstance(v, (int, float, np.floating)):
+                    upd[k] = float(v)
+                else:
+                    upd[k] = v
+        if bc_status is not None:
+            upd["bc_status"] = str(bc_status)
 
         with self._lock:
             self._latest.update(upd)
@@ -973,6 +998,29 @@ def _subsample_long_runs(d_arr, max_per_run):
             picks.append(end - 1)   # always keep the death frame
             keep.extend(picks)
     return np.array(sorted(set(keep)), dtype=np.int64)
+
+
+def _bc_health_status(train_loss, val_loss, val_acc):
+    """Categorise the train-vs-val signal into a small set of statuses
+    for live display. Read-the-gap-of-the-loss heuristic:
+
+    - 'warming up'  — no val measurement yet (NaN)
+    - 'underfit'    — both losses high (network can't fit even train)
+    - 'overfit'     — train_loss << val_loss (gap > 0.15)
+    - 'healthy'     — both losses low and close (val < 0.4, gap < 0.10)
+    - 'converging'  — making progress but not yet at 'healthy' thresholds
+    """
+    import math
+    if math.isnan(train_loss) or math.isnan(val_loss):
+        return "warming up"
+    gap = val_loss - train_loss
+    if gap > 0.15:
+        return "overfit"
+    if train_loss > 0.55 and val_loss > 0.55:
+        return "underfit"
+    if val_loss < 0.4 and abs(gap) < 0.10:
+        return "healthy"
+    return "converging"
 
 
 def _augment_batch(x, brightness_max=0.10, shift_w_max=3, shift_h_max=2):
@@ -1542,6 +1590,7 @@ def record_demos_synth(target_transitions=50_000,
                        expert_depth=_EXPERT_TREE_DEPTH,
                        use_screencast=True,
                        report_every_s=15.0,
+                       viz_port=None,
                        online_bc_weights=None,
                        online_bc_init_weights=None,
                        online_bc_lr=1e-3,
@@ -1606,6 +1655,7 @@ def record_demos_synth(target_transitions=50_000,
                     use_screencast=use_screencast,
                     use_state_wedge=True)
     rb  = ReplayBuffer(capacity=max(target_transitions, 100_000))
+    viz = _AgentVizServer(port=viz_port) if viz_port else None
 
     online_bc = online_bc_weights is not None
     if online_bc:
@@ -1678,6 +1728,33 @@ def record_demos_synth(target_transitions=50_000,
             s2, r, done = env.step(a_apply)
             rb.push(s, a_apply, r, s2, done)   # replay reflects what was DONE
             cur_run += 1
+
+            if viz is not None:
+                bc_status = (_bc_health_status(last_loss, last_val_loss, last_val_acc)
+                             if online_bc else None)
+                bc_beta = None
+                if online_bc and online_bc_dagger:
+                    if bc_step_count > online_bc_dagger_warmup_steps:
+                        bc_beta = max(
+                            0.0,
+                            1.0 - (bc_step_count - online_bc_dagger_warmup_steps)
+                                  / online_bc_dagger_mix_decay,
+                        )
+                    else:
+                        bc_beta = 1.0
+                viz.update(
+                    frame_stack=s, action=a_apply,
+                    episode=n_episodes, step=cur_run,
+                    epsilon=0.0, reward=r,
+                    bc_step=(bc_step_count if online_bc else None),
+                    bc_train_loss=(last_loss if online_bc else None),
+                    bc_val_loss=(last_val_loss if online_bc else None),
+                    bc_val_acc=(last_val_acc if online_bc else None),
+                    bc_val_jR=(last_val_jR if online_bc else None),
+                    bc_val_jP=(last_val_jP if online_bc else None),
+                    bc_status=bc_status,
+                    bc_beta=bc_beta,
+                )
 
             if online_bc:
                 s_tensor = torch.from_numpy(s)

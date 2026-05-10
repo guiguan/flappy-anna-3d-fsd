@@ -20,6 +20,12 @@ h1{margin:0 0 12px;font-size:16px;color:#aaa;font-weight:500}
 .stats .k{color:#888}
 .stats .v{color:#eee;text-align:right}
 .disconnected{color:#f87171}
+.bc-status{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px}
+.bc-status.healthy   {background:#14532d;color:#86efac;border:1px solid #16a34a}
+.bc-status.converging{background:#1e3a8a;color:#93c5fd;border:1px solid #2563eb}
+.bc-status.overfit   {background:#7c2d12;color:#fca5a5;border:1px solid #dc2626}
+.bc-status.underfit  {background:#78350f;color:#fcd34d;border:1px solid #d97706}
+.bc-status.warmingup {background:#1f2937;color:#9ca3af;border:1px solid #4b5563}
 </style></head><body>
 <h1>Flappy Anna — Agent View <span id="status"></span>
   <button id="popout" onclick="popout()"
@@ -51,6 +57,18 @@ h1{margin:0 0 12px;font-size:16px;color:#aaa;font-weight:500}
       <span class="k">gap_y</span><span class="v" id="gapY">—</span>
     </div>
   </div>
+  <div class="panel" id="bc_panel" style="display:none">
+    <h2>online bc training <span class="bc-status warmingup" id="bc_status_pill">—</span></h2>
+    <div class="stats">
+      <span class="k">grad_steps</span><span class="v" id="bc_step">—</span>
+      <span class="k">train_loss</span><span class="v" id="bc_train">—</span>
+      <span class="k">val_loss</span><span class="v" id="bc_val">—</span>
+      <span class="k">val_acc</span><span class="v" id="bc_acc">—</span>
+      <span class="k">val_jump_R</span><span class="v" id="bc_jR">—</span>
+      <span class="k">val_jump_P</span><span class="v" id="bc_jP">—</span>
+      <span class="k">DAgger β</span><span class="v" id="bc_beta">—</span>
+    </div>
+  </div>
 </div>
 <script>
 const canvases = [0,1,2,3].map(i => document.getElementById('f'+i));
@@ -78,6 +96,26 @@ async function tick() {
     document.getElementById('ret').textContent = s.ret!=null?s.ret.toFixed(2):'—';
     document.getElementById('pY').textContent  = s.playerY!=null?s.playerY.toFixed(2):'—';
     document.getElementById('gapY').textContent = s.gapY!=null?s.gapY.toFixed(2):'—';
+
+    // Online BC / DAgger training panel — hidden if no training is happening.
+    const bcPanel = document.getElementById('bc_panel');
+    if (s.bc_step != null) {
+      bcPanel.style.display = '';
+      document.getElementById('bc_step').textContent  = s.bc_step;
+      document.getElementById('bc_train').textContent = s.bc_train_loss!=null?s.bc_train_loss.toFixed(3):'—';
+      document.getElementById('bc_val').textContent   = s.bc_val_loss!=null?s.bc_val_loss.toFixed(3):'—';
+      document.getElementById('bc_acc').textContent   = s.bc_val_acc!=null?(100*s.bc_val_acc).toFixed(1)+'%':'—';
+      document.getElementById('bc_jR').textContent    = s.bc_val_jR!=null?(100*s.bc_val_jR).toFixed(0)+'%':'—';
+      document.getElementById('bc_jP').textContent    = s.bc_val_jP!=null?(100*s.bc_val_jP).toFixed(0)+'%':'—';
+      document.getElementById('bc_beta').textContent  = s.bc_beta!=null?s.bc_beta.toFixed(2):'—';
+      const pill = document.getElementById('bc_status_pill');
+      const status = s.bc_status || 'warming up';
+      pill.textContent = status;
+      const cls = status.replace(/\s+/g, '');   // 'warming up' → 'warmingup'
+      pill.className = 'bc-status ' + cls;
+    } else {
+      bcPanel.style.display = 'none';
+    }
   } catch (e) {
     document.getElementById('status').textContent = '(disconnected)';
     document.getElementById('status').className = 'disconnected';
