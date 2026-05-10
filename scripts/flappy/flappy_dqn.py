@@ -384,6 +384,20 @@ class FlappyEnv:
         return self._stack(), float(reward), bool(done)
 
 
+def _pick_device():
+    """Best torch device available: cuda > mps > cpu. Apple Silicon's MPS
+    backend is ~2-8x faster than CPU on QNet-scale work, especially for
+    full-dataset eval passes at the end of each epoch. We keep the
+    underlying numpy buffers on CPU and move only the per-batch tensors
+    to the device — the full BC dataset (~5 GB float32 for 50k frames)
+    would otherwise OOM most consumer GPUs."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 class QNet(nn.Module):
     def __init__(self, n_actions=2, in_channels=FRAME_STACK):
         super().__init__()
@@ -650,10 +664,12 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
     env       = FlappyEnv(shaping=shaping, use_screencast=use_screencast,
                           use_state_wedge=use_state_wedge)
     viz       = _AgentVizServer(port=viz_port) if viz_port else None
-    online    = QNet()
-    target    = QNet()
+    device    = _pick_device()
+    print(f"train: device={device}")
+    online    = QNet().to(device)
+    target    = QNet().to(device)
     if init_weights_path is not None:
-        online.load_state_dict(torch.load(init_weights_path, map_location="cpu"))
+        online.load_state_dict(torch.load(init_weights_path, map_location=device))
         print(f"warm-started online net from {init_weights_path}")
     target.load_state_dict(online.state_dict())
     target.eval()
@@ -696,7 +712,7 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
             while not done:
                 eps = eps_now(step)
                 with torch.no_grad():
-                    qv = online(torch.from_numpy(s).unsqueeze(0))
+                    qv = online(torch.from_numpy(s).unsqueeze(0).to(device))
                 if random.random() < eps:
                     a = random.choice([0, 1])
                 else:
@@ -727,11 +743,11 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
 
                 if len(rb) > warmup and step % LEARN_EVERY == 0:
                     s_b, a_b, r_b, s2_b, d_b = rb.sample(BATCH)
-                    s_t   = torch.from_numpy(s_b)
-                    s2_t  = torch.from_numpy(s2_b)
-                    a_t   = torch.from_numpy(a_b)
-                    r_t   = torch.from_numpy(r_b)
-                    d_t   = torch.from_numpy(d_b)
+                    s_t   = torch.from_numpy(s_b).to(device)
+                    s2_t  = torch.from_numpy(s2_b).to(device)
+                    a_t   = torch.from_numpy(a_b).to(device)
+                    r_t   = torch.from_numpy(r_b).to(device)
+                    d_t   = torch.from_numpy(d_b).to(device)
                     q_pred = online(s_t).gather(1, a_t.unsqueeze(1)).squeeze(1)
                     with torch.no_grad():
                         q_next = target(s2_t).max(dim=1).values
@@ -754,7 +770,7 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
     finally:
         log_f.close()
 
-    torch.save(online.state_dict(), weights_path)
+    torch.save({k: v.cpu() for k, v in online.state_dict().items()}, weights_path)
     print(f"saved weights to {weights_path}")
     if replay_path is not None:
         rb.save(replay_path)
@@ -773,8 +789,9 @@ def evaluate(weights_path=None, duration_s=60,
     env = FlappyEnv(use_screencast=use_screencast,
                     use_state_wedge=use_state_wedge)
     viz = _AgentVizServer(port=viz_port) if viz_port else None
-    net = QNet()
-    net.load_state_dict(torch.load(weights_path, map_location="cpu"))
+    device = _pick_device()
+    net = QNet().to(device)
+    net.load_state_dict(torch.load(weights_path, map_location=device))
     net.eval()
 
     deaths = 0
@@ -787,7 +804,7 @@ def evaluate(weights_path=None, duration_s=60,
     t0 = time.time()
     while time.time() - t0 < duration_s:
         with torch.no_grad():
-            qv = net(torch.from_numpy(s).unsqueeze(0))
+            qv = net(torch.from_numpy(s).unsqueeze(0).to(device))
         a = int(qv.argmax(dim=1).item())
         s2, r, done = env.step(a)
         trace.append((total_steps, a, round(r, 2)))
@@ -842,8 +859,9 @@ def evaluate_endless(weights_path=None, duration_s=None,
     env = FlappyEnv(use_screencast=use_screencast,
                     use_state_wedge=use_state_wedge)
     viz = _AgentVizServer(port=viz_port) if viz_port else None
-    net = QNet()
-    net.load_state_dict(torch.load(weights_path, map_location="cpu"))
+    device = _pick_device()
+    net = QNet().to(device)
+    net.load_state_dict(torch.load(weights_path, map_location=device))
     net.eval()
 
     runs = []
@@ -859,7 +877,7 @@ def evaluate_endless(weights_path=None, duration_s=None,
             if duration_s is not None and time.time() - t0 >= duration_s:
                 break
             with torch.no_grad():
-                qv = net(torch.from_numpy(s).unsqueeze(0))
+                qv = net(torch.from_numpy(s).unsqueeze(0).to(device))
             a = int(qv.argmax(dim=1).item())
             s_in = s
             s, r, done = env.step(a)
@@ -1047,18 +1065,28 @@ def behavior_clone(demos_path=None,
 
     n_jumps_train = int(a_train.sum().item())
     n_train = len(a_train)
+    device = _pick_device()
     print(f"BC dataset: total={n_total}  train={n_train}  val={n_val}  "
-          f"augment={'on' if augment else 'off'}")
+          f"augment={'on' if augment else 'off'}  device={device}")
     print(f"  train jumps: {n_jumps_train} ({100*n_jumps_train/max(n_train,1):.1f}%)")
 
     # Class-weighted cross-entropy. Without this the network collapses to
     # "always predict no-jump" (95%-ish accuracy, useless policy).
     pos_weight = (n_train - n_jumps_train) / max(n_jumps_train, 1)
-    weights = torch.tensor([1.0, float(pos_weight)], dtype=torch.float32)
+    weights = torch.tensor([1.0, float(pos_weight)], dtype=torch.float32, device=device)
     print(f"  class weight for 'jump': {pos_weight:.2f}")
 
-    net = QNet()
+    net = QNet().to(device)
     opt = optim.Adam(net.parameters(), lr=lr)
+
+    def _full_pred(s_cpu, chunk=1024):
+        """Forward `s_cpu` through the net in chunks, return predictions on CPU.
+        Avoids materializing the full ~5 GB activation set on the device."""
+        out_chunks = []
+        for s_idx in range(0, len(s_cpu), chunk):
+            batch = s_cpu[s_idx:s_idx + chunk].to(device, non_blocking=True)
+            out_chunks.append(net(batch).argmax(1).cpu())
+        return torch.cat(out_chunks)
 
     best_val_score = -1.0
     best_epoch = 0
@@ -1070,11 +1098,12 @@ def behavior_clone(demos_path=None,
         running_loss, n_batches = 0.0, 0
         for start in range(0, n_train, batch_size):
             idx = perm[start:start + batch_size]
-            batch = s_train[idx]
+            batch = s_train[idx].to(device, non_blocking=True)
+            a_b = a_train[idx].to(device, non_blocking=True)
             if augment:
                 batch = _augment_batch(batch)
             logits = net(batch)
-            loss = F.cross_entropy(logits, a_train[idx], weight=weights)
+            loss = F.cross_entropy(logits, a_b, weight=weights)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
@@ -1085,13 +1114,12 @@ def behavior_clone(demos_path=None,
 
         net.eval()
         with torch.no_grad():
-            t_logits = net(s_train)
-            t_pred = t_logits.argmax(1)
+            t_pred = _full_pred(s_train)
             t_acc = (t_pred == a_train).float().mean().item()
             t_jump_R = float(((t_pred == 1) & (a_train == 1)).sum()) / max(int(a_train.sum().item()), 1)
             t_jump_P = float(((t_pred == 1) & (a_train == 1)).sum()) / max(int((t_pred == 1).sum().item()), 1)
             if n_val > 0:
-                v_pred = net(s_val).argmax(1)
+                v_pred = _full_pred(s_val)
                 v_acc  = (v_pred == a_val).float().mean().item()
                 v_jump_R = float(((v_pred == 1) & (a_val == 1)).sum()) / max(int(a_val.sum().item()), 1)
                 v_jump_P = float(((v_pred == 1) & (a_val == 1)).sum()) / max(int((v_pred == 1).sum().item()), 1)
@@ -1125,7 +1153,9 @@ def behavior_clone(demos_path=None,
         net.load_state_dict(best_state)
         print(f"\nrestored best-val weights from epoch {best_epoch} "
               f"(val_balanced={100*best_val_score:.1f}%)")
-    torch.save(net.state_dict(), weights_path)
+    # Save weights as CPU tensors so loading later is portable across
+    # devices without needing map_location magic.
+    torch.save({k: v.cpu() for k, v in net.state_dict().items()}, weights_path)
     print(f"saved BC weights to {weights_path}")
     return net
 
@@ -1540,7 +1570,8 @@ def record_demos_synth(target_transitions=50_000,
     online_bc = online_bc_weights is not None
     if online_bc:
         _ensure_dir(_MODEL_DIR)
-        bc_net = QNet()
+        bc_device = _pick_device()
+        bc_net = QNet().to(bc_device)
         bc_opt = optim.Adam(bc_net.parameters(), lr=online_bc_lr)
         # Class-balanced sampling — each batch has equal jump / no-jump
         # samples so the loss isn't dominated by the 95% no-jump frames.
@@ -1592,9 +1623,10 @@ def record_demos_synth(target_transitions=50_000,
                     s_batch = torch.stack(
                         [jump_buf[i] for i in j_idx]
                         + [nojump_buf[i] for i in n_idx]
-                    )
+                    ).to(bc_device)
                     a_batch = torch.tensor(
-                        [1] * half + [0] * half, dtype=torch.int64
+                        [1] * half + [0] * half, dtype=torch.int64,
+                        device=bc_device,
                     )
                     s_batch = _augment_batch(s_batch)
                     bc_net.train()
@@ -1609,7 +1641,8 @@ def record_demos_synth(target_transitions=50_000,
                 # Periodic snapshot.
                 if len(rb) >= next_snapshot:
                     snap_path = f"{online_bc_weights}.{next_snapshot // 1000}k.pt"
-                    torch.save(bc_net.state_dict(), snap_path)
+                    torch.save({k: v.cpu() for k, v in bc_net.state_dict().items()},
+                               snap_path)
                     print(f"    [{time.time()-t_start:6.1f}s] BC snapshot @ "
                           f"{len(rb)} → {snap_path}  loss={last_loss:.3f}  "
                           f"steps={bc_step_count}")
@@ -1641,7 +1674,8 @@ def record_demos_synth(target_transitions=50_000,
     print(f"  episodes:  {n_episodes}")
     print(f"  elapsed:   {time.time()-t_start:.1f}s")
     if online_bc:
-        torch.save(bc_net.state_dict(), online_bc_weights)
+        torch.save({k: v.cpu() for k, v in bc_net.state_dict().items()},
+                   online_bc_weights)
         print(f"  online BC weights → {online_bc_weights}  "
               f"(loss={last_loss:.3f}, steps={bc_step_count})")
     return rb
