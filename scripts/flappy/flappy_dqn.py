@@ -1531,10 +1531,13 @@ def _leaf_score(s):
     NOTE: trying to project Anna's free-fall trajectory forward to the
     obstacle (so the leaf score evaluates "where she'll arrive" rather
     than "where she is now") regressed live play (avg life 9.8 s →
-    ~5 s). The projection assumes no further jumps after the leaf,
-    which is unrealistic — the actual policy keeps oscillating with
-    jumps. The simple "be near gap altitude now" heuristic naturally
-    encourages oscillation around the gap and is more robust."""
+    ~5 s). Tried adding a 0.4-weighted second-obstacle term in
+    addition: also regressed live (deeper depths catastrophic, depth=8
+    no improvement). The simple "be near gap altitude now" heuristic
+    naturally encourages oscillation around the gap and is the most
+    robust option found so far. Further improvements likely need a
+    different *algorithm* (e.g. closed-form trajectory optimization)
+    rather than a smarter leaf score."""
     if s is None:
         return -1e9
     pY, _vY, pX, obs = s
@@ -1559,7 +1562,11 @@ def _tree_score(s, depth):
     return max(_tree_score(sj, depth - 1), _tree_score(sn, depth - 1))
 
 
-def _synthetic_expert_action(state, depth=_EXPERT_TREE_DEPTH):
+_EXPERT_LAG_COMPENSATION_S = 0.0   # disabled by default — empirically regresses
+
+
+def _synthetic_expert_action(state, depth=_EXPERT_TREE_DEPTH,
+                             lag_s=_EXPERT_LAG_COMPENSATION_S):
     """Forward-simulation expert action (0=no-op, 1=jump). Reads
     window.__agentState fields (playerY, playerVelocityY, worldOffset,
     obstacles) and runs depth-limited tree search over future jump/no-jump
@@ -1567,13 +1574,34 @@ def _synthetic_expert_action(state, depth=_EXPERT_TREE_DEPTH):
     heuristic (gap-proximity + bound-margin); deterministic, ties go to
     no-jump (Anna only jumps when it's strictly better).
 
-    `depth` defaults to 8 (~0.8 s lookahead, 256 leaves, ~1 ms/call)."""
+    `depth` defaults to 8 (~0.8 s lookahead, 256 leaves, ~1 ms/call).
+
+    `lag_s` (default 0.05 s) projects the input state forward by lag_s
+    under free-fall before running the search. Compensates for the
+    observation→action latency: by the time the chosen action takes
+    effect in the live game, ~50-100ms have passed (slow_press hold +
+    screencast frame wait + tree-search compute), so Anna's actual
+    state has drifted from what the agent observed. Planning against
+    the lag-projected state aligns the search horizon with the true
+    action-effective time. Set to 0.0 for no compensation (matches the
+    pre-lag-fix behaviour used by all unit tests / closed-loop sims)."""
     if state is None or state.get("mode") != 1:
         return 0
+    pY = float(state["playerY"])
+    vY = float(state.get("playerVelocityY") or 0.0)
+    pX = float(state.get("worldOffset") or 0.0)
+    if lag_s > 0.0:
+        # Project pY, vY forward under free fall (no jump assumed during
+        # lag — even if the agent decides to jump, the keydown→jumpStarted
+        # flow takes a frame on the game side anyway).
+        vY_lag = vY + _GRAVITY * lag_s
+        if vY_lag < -_MAX_FALL_SPEED: vY_lag = -_MAX_FALL_SPEED
+        # Trapezoidal integration for pY (linear if no terminal-vel kick-in).
+        pY = pY + 0.5 * (vY + vY_lag) * lag_s
+        vY = vY_lag
+        pX = pX + _SCROLL_SPEED * lag_s
     s = (
-        float(state["playerY"]),
-        float(state.get("playerVelocityY") or 0.0),
-        float(state.get("worldOffset") or 0.0),
+        pY, vY, pX,
         tuple((float(o["x"]), float(o["gapCenterY"]))
               for o in (state.get("obstacles") or [])),
     )
