@@ -1323,14 +1323,22 @@ _FRAMES_PER_AGENT_STEP = 6
 # ~0.65 below, ~0.65 each side. Also shrunk by 0.1.
 # Effective safe zone (when worldOffset is within X-overlap of a pillar):
 #   gapCenterY - _y_gap_bot(vY)  <  playerY  <  gapCenterY + _y_gap_top(vY)
-# At |vY|=MAX_FALL_SPEED (=5) the game rotates Anna by ±π/6 (=30°), and a
-# rotated 1.6×1.3 AABB grows in y by ~0.1 vs upright — the safe zone in
-# the simulator therefore shrinks by ~_ROTATION_GROWTH * |vY|/MAX_FALL_SPEED
-# so the search rejects trajectories that would clip in the live game.
+# Player AABB derived from main.ts geometry: capsule body (-0.65 to +0.65),
+# head sphere (top at +0.98), cap-dome scaled sphere (top at +1.16). Width
+# dominated by wings at ±0.675. Pillar body cylinder ±0.5/0.62. Both AABBs
+# shrunk by 0.1 in the game's collision check.
+#
+# Upright safe zone: pY < gapY + 1.54, pY > gapY - 2.05.
+#
+# At |vY|=MAX_FALL_SPEED the game rotates Anna by ±30°, growing her AABB
+# vertically by ~0.20 (rotated 1.81×1.35 box) — the safe zone shrinks
+# linearly with |vY|. Margins are intentionally a hair tighter than the
+# pure derivation to absorb residual sim-vs-real mismatch (frame-count
+# jitter, Three.js's exact AABB vs my analytic one).
 _X_OVERLAP_DIST   = 1.05   # |worldOffset - pillar.x| below this → overlapping
-_Y_GAP_TOP_BASE   = 1.65   # upright max playerY - gapCenterY before clipping top
-_Y_GAP_BOT_BASE   = 1.95   # upright max gapCenterY - playerY before clipping bottom
-_ROTATION_GROWTH  = 0.10   # extra Y half-extent at terminal vY
+_Y_GAP_TOP_BASE   = 1.50   # upright max playerY - gapCenterY before clipping top
+_Y_GAP_BOT_BASE   = 2.00   # upright max gapCenterY - playerY before clipping bottom
+_ROTATION_GROWTH  = 0.15   # extra Y half-extent at terminal vY
 
 
 def _y_gap_top(vY):
