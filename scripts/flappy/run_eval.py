@@ -10,7 +10,7 @@ for _d in _candidates:
         sys.path.insert(0, str(_d))
         break
 
-from flappy_dqn import evaluate
-runs = evaluate(weights_path="/tmp/flappy_qnet.pt",
+from flappy_dqn import evaluate, _MODEL_DIR
+runs = evaluate(weights_path=str(_MODEL_DIR / "flappy_qnet.pt"),
                 duration_s=60,
                 trace_path="/tmp/flappy_eval_trace.txt")

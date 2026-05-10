@@ -1,7 +1,7 @@
 """DQfD-style RL fine-tune from BC weights.
 
-Starts from /tmp/flappy_qnet_bc.pt (the behavior-cloned policy that evaluates
-to ~11.6 s avg life) and runs RL with:
+Starts from data/models/flappy_qnet_bc.pt (the behavior-cloned policy
+that evaluates to ~11.6 s avg life) and runs RL with:
   * Demos PINNED in the replay buffer — they appear in 25% of every gradient
     batch and are NEVER evicted, so the BC behavior is constantly reinforced
     no matter how much self-play accumulates.
@@ -24,14 +24,17 @@ for _d in _candidates:
         break
 
 import os, shutil, time
-from flappy_dqn import train, evaluate
+from flappy_dqn import (train, evaluate, list_demo_paths,
+                        _MODEL_DIR, _DEMO_DIR)
 
-WEIGHTS       = "/tmp/flappy_qnet_dqfd.pt"
-WEIGHTS_BEST  = "/tmp/flappy_qnet_dqfd_best.pt"
-WEIGHTS_INIT  = "/tmp/flappy_qnet_bc.pt"      # BC weights as starting point
-REPLAY        = "/tmp/flappy_replay_dqfd.npz"
-OPT_STATE     = "/tmp/flappy_opt_dqfd.pt"
-DEMOS         = "/tmp/flappy_demos.npz"
+WEIGHTS       = str(_MODEL_DIR / "flappy_qnet_dqfd.pt")
+WEIGHTS_BEST  = str(_MODEL_DIR / "flappy_qnet_dqfd_best.pt")
+WEIGHTS_INIT  = str(_MODEL_DIR / "flappy_qnet_bc.pt")
+REPLAY        = str(_DEMO_DIR / "flappy_replay_dqfd.npz")
+OPT_STATE     = str(_MODEL_DIR / "flappy_opt_dqfd.pt")
+# Most-recent demo recording in data/training/.
+_demo_paths   = list_demo_paths()
+DEMOS         = _demo_paths[-1] if _demo_paths else None
 
 EPS_PER_ROUND          = 200
 EVAL_DURATION_S        = 60
@@ -43,13 +46,13 @@ REGRESSION_HITS_NEEDED = 2
 for p in [WEIGHTS, WEIGHTS_BEST, REPLAY, OPT_STATE]:
     if os.path.exists(p):
         os.remove(p); print(f"removed {p}")
-for p in pathlib.Path("/tmp").glob("flappy_qnet_dqfd_round*.pt"):
+for p in _MODEL_DIR.glob("flappy_qnet_dqfd_round*.pt"):
     p.unlink(); print(f"removed {p}")
 
 assert os.path.exists(WEIGHTS_INIT), \
     f"BC init weights not found at {WEIGHTS_INIT} — run run_bc.py first"
-assert os.path.exists(DEMOS), \
-    f"demos not found at {DEMOS} — run run_record_demos.py first"
+assert DEMOS is not None and os.path.exists(DEMOS), \
+    f"demos not found in {_DEMO_DIR} — run run_record_demos.py first"
 
 best_avg_s = 0.0
 best_round = -1
@@ -88,7 +91,7 @@ try:
               lr=1e-5)                    # very small steps to refine BC
         train_s = time.time() - t0
 
-        snap = f"/tmp/flappy_qnet_dqfd_round{round_num}.pt"
+        snap = str(_MODEL_DIR / f"flappy_qnet_dqfd_round{round_num}.pt")
         shutil.copy(WEIGHTS, snap)
         print(f"snapshotted weights to {snap}")
 

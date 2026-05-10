@@ -12,10 +12,10 @@ for _d in _candidates:
         break
 
 import time
-from flappy_dqn import train
+from flappy_dqn import train, _MODEL_DIR
 
 t0 = time.time()
 train(total_episodes=100,
       log_path="/tmp/flappy_train_log.csv",
-      weights_path="/tmp/flappy_qnet.pt")
+      weights_path=str(_MODEL_DIR / "flappy_qnet.pt"))
 print(f"total elapsed: {time.time()-t0:.0f}s")

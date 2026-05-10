@@ -12,13 +12,13 @@ for _d in _candidates:
         break
 
 import time
-from flappy_dqn import train, evaluate
+from flappy_dqn import train, evaluate, _MODEL_DIR
 
 ROUNDS = 3
 EPS_PER_ROUND = 300
 EVAL_DURATION_S = 30  # short check between rounds; full endless eval at the end
 
-WEIGHTS = "/tmp/flappy_qnet.pt"
+WEIGHTS = str(_MODEL_DIR / "flappy_qnet.pt")
 results = []
 
 t0_total = time.time()

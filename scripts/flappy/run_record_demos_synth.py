@@ -6,8 +6,9 @@ over future actions to pick the safest jump/no-jump at each step. Records
 pixel transitions in the same .npz format as run_record_demos.py so
 behavior_clone() can load them straight into the replay buffer.
 
-Requires the dev build with the agent wedge loaded so __agentState is
-populated. Connects through browser-harness like the other runners.
+Output defaults to <repo>/data/training/flappy_demos_synth_<TS>.npz
+(auto-suffixed per session). Requires the dev build with the agent wedge
+loaded so __agentState is populated.
 """
 import sys, pathlib
 _here = pathlib.Path(globals().get("__file__", "<exec>"))
@@ -22,7 +23,7 @@ for _d in _candidates:
 
 from flappy_dqn import record_demos_synth
 
+# output=None → data/training/flappy_demos_synth_<YYYYMMDD>_<HHMMSS>.npz
 record_demos_synth(target_transitions=50_000,
-                   output="/tmp/flappy_demos_synth.npz",
                    expert_depth=8,
                    use_screencast=True)

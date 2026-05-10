@@ -2,10 +2,10 @@
 
 Compared to run_train_forever.py:
   * Cold-starts (deletes existing weights/replay/optimizer files at launch).
-  * Per-round weight snapshot at /tmp/flappy_qnet_round{N}.pt
+  * Per-round weight snapshot at data/models/flappy_qnet_round{N}.pt
   * Best-so-far tracking: weights from the round with highest avg-life are
-    copied to /tmp/flappy_qnet_best.pt; on regression-stop the best file is
-    promoted back to /tmp/flappy_qnet.pt.
+    copied to data/models/flappy_qnet_best.pt; on regression-stop the best
+    file is promoted back to data/models/flappy_qnet.pt.
   * Persistent Adam optimizer state across rounds (no momentum reset).
   * Larger replay buffer (20 k transitions ~= 4.5 GB peak RAM, 1.1 GB on disk).
   * Regression guard: stops if avg-life is <80% of the best-so-far for two
@@ -23,13 +23,15 @@ for _d in _candidates:
         break
 
 import os, shutil, time
-from flappy_dqn import train, evaluate
+from flappy_dqn import train, evaluate, list_demo_paths, _MODEL_DIR, _DEMO_DIR
 
-WEIGHTS       = "/tmp/flappy_qnet.pt"
-WEIGHTS_BEST  = "/tmp/flappy_qnet_best.pt"
-REPLAY        = "/tmp/flappy_replay.npz"
-OPT_STATE     = "/tmp/flappy_opt.pt"
-DEMOS         = "/tmp/flappy_demos.npz"   # human demos, loaded at round 1
+WEIGHTS       = str(_MODEL_DIR / "flappy_qnet.pt")
+WEIGHTS_BEST  = str(_MODEL_DIR / "flappy_qnet_best.pt")
+REPLAY        = str(_DEMO_DIR / "flappy_replay.npz")
+OPT_STATE     = str(_MODEL_DIR / "flappy_opt.pt")
+# Human demos (most recent recording session). None = skip demo seeding.
+_demo_paths   = list_demo_paths()
+DEMOS         = _demo_paths[-1] if _demo_paths else None
 
 EPS_PER_ROUND          = 250
 EVAL_DURATION_S        = 60
@@ -44,7 +46,7 @@ for p in [WEIGHTS, WEIGHTS_BEST, REPLAY, OPT_STATE]:
     if os.path.exists(p):
         os.remove(p); print(f"removed {p}")
 # Also clear any stale per-round snapshots
-for p in pathlib.Path("/tmp").glob("flappy_qnet_round*.pt"):
+for p in _MODEL_DIR.glob("flappy_qnet_round*.pt"):
     p.unlink(); print(f"removed {p}")
 
 best_avg_s = 0.0
@@ -89,7 +91,7 @@ try:
         train_s = time.time() - t0
 
         # Snapshot per-round weights so we can roll back to any round.
-        snapshot = f"/tmp/flappy_qnet_round{round_num}.pt"
+        snapshot = str(_MODEL_DIR / f"flappy_qnet_round{round_num}.pt")
         shutil.copy(WEIGHTS, snapshot)
         print(f"snapshotted weights to {snapshot}")
 

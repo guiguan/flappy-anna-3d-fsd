@@ -627,7 +627,7 @@ class _AgentVizServer:
 
 
 def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
-          weights_path="/tmp/flappy_qnet.pt", warmup=500,
+          weights_path=None, warmup=500,
           init_weights_path=None, eps_start=1.0, eps_end=0.05,
           decay_steps=5_000, shaping=False,
           replay_path=None, replay_capacity=10_000,
@@ -645,6 +645,8 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
     If `shaping=True`, the env adds a per-step gap-alignment bonus.
     If `use_screencast=True`, the env reads frames from Page.startScreencast
     instead of Page.captureScreenshot — flicker-free for a watching user."""
+    if weights_path is None:
+        weights_path = str(_ensure_dir(_MODEL_DIR) / "flappy_qnet.pt")
     env       = FlappyEnv(shaping=shaping, use_screencast=use_screencast,
                           use_state_wedge=use_state_wedge)
     viz       = _AgentVizServer(port=viz_port) if viz_port else None
@@ -763,9 +765,11 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
     return log_rows
 
 
-def evaluate(weights_path="/tmp/flappy_qnet.pt", duration_s=60,
+def evaluate(weights_path=None, duration_s=60,
              trace_path="/tmp/flappy_eval_trace.txt", use_screencast=False,
              use_state_wedge=False, viz_port=None):
+    if weights_path is None:
+        weights_path = str(_MODEL_DIR / "flappy_qnet.pt")
     env = FlappyEnv(use_screencast=use_screencast,
                     use_state_wedge=use_state_wedge)
     viz = _AgentVizServer(port=viz_port) if viz_port else None
@@ -827,12 +831,14 @@ def evaluate(weights_path="/tmp/flappy_qnet.pt", duration_s=60,
     return runs
 
 
-def evaluate_endless(weights_path="/tmp/flappy_qnet.pt", duration_s=None,
+def evaluate_endless(weights_path=None, duration_s=None,
                      report_every_s=20.0, use_screencast=False,
                      use_state_wedge=False, viz_port=None):
     """Greedy rollout that keeps restarting on death. Runs until `duration_s`
     elapses (or forever if None — Ctrl-C to stop). Prints rolling stats every
     `report_every_s`. Set `use_screencast=True` for flicker-free playback."""
+    if weights_path is None:
+        weights_path = str(_MODEL_DIR / "flappy_qnet.pt")
     env = FlappyEnv(use_screencast=use_screencast,
                     use_state_wedge=use_state_wedge)
     viz = _AgentVizServer(port=viz_port) if viz_port else None
@@ -962,8 +968,8 @@ def _augment_batch(x, brightness_max=0.10, shift_w_max=3, shift_h_max=2):
     return x
 
 
-def behavior_clone(demos_path="/tmp/flappy_demos.npz",
-                   weights_path="/tmp/flappy_qnet_bc.pt",
+def behavior_clone(demos_path=None,
+                   weights_path=None,
                    epochs=30, batch_size=64, lr=1e-3, val_frac=0.1,
                    patience=0,
                    max_per_run=500, augment=True):
@@ -988,12 +994,21 @@ def behavior_clone(demos_path="/tmp/flappy_demos.npz",
     import sys as _s
     _s.stdout.reconfigure(line_buffering=True)
 
+    if demos_path is None:
+        demos_path = list_demo_paths()
+        if not demos_path:
+            raise RuntimeError(
+                f"no demo recordings found in {_DEMO_DIR}. "
+                "Record some with run_record_demos.py first."
+            )
     if isinstance(demos_path, (list, tuple)):
         demos_paths = [str(p) for p in demos_path]
     else:
         demos_paths = [str(demos_path)]
     if not demos_paths:
         raise RuntimeError("behavior_clone: empty demos_path list")
+    if weights_path is None:
+        weights_path = str(_ensure_dir(_MODEL_DIR) / "flappy_qnet_bc.pt")
 
     rb = ReplayBuffer(capacity=1_000_000)
     for p in demos_paths:
@@ -1115,12 +1130,22 @@ def behavior_clone(demos_path="/tmp/flappy_demos.npz",
     return net
 
 
+# --- Repo-tracked artifact locations ----------------------------------------
+# data/training/  — human + synth demo recordings (.npz). Auto-suffixed
+#                   per session. Files are gitignored (large) but the dir is
+#                   tracked via .gitkeep.
+# data/models/    — trained model weights (.pt). Files gitignored.
+# Both survive macOS /tmp cleanup and travel with the codebase as paths.
+_DEMO_DIR  = pathlib.Path(__file__).resolve().parents[2] / "data" / "training"
+_MODEL_DIR = pathlib.Path(__file__).resolve().parents[2] / "data" / "models"
+
+
+def _ensure_dir(p):
+    pathlib.Path(p).mkdir(parents=True, exist_ok=True)
+    return p
+
+
 # --- Human demo recording ---------------------------------------------------
-# Repo-tracked location for human demos. Each session writes its own
-# auto-suffixed file so back-to-back recordings don't overwrite each other,
-# and the .npz files are negated in .gitignore so they travel with the
-# repo (surviving /tmp cleanup).
-_DEMO_DIR = pathlib.Path(__file__).resolve().parents[2] / "data" / "training"
 
 
 def list_demo_paths():
@@ -1467,7 +1492,7 @@ def _synthetic_expert_action(state, depth=_EXPERT_TREE_DEPTH):
 
 def record_demos_synth(target_transitions=50_000,
                        max_duration_s=None,
-                       output="/tmp/flappy_demos_synth.npz",
+                       output=None,
                        expert_depth=_EXPERT_TREE_DEPTH,
                        use_screencast=True,
                        report_every_s=15.0,
@@ -1501,6 +1526,10 @@ def record_demos_synth(target_transitions=50_000,
     import sys as _s
     _s.stdout.reconfigure(line_buffering=True)
 
+    if output is None:
+        _ensure_dir(_DEMO_DIR)
+        output = str(_DEMO_DIR / f"flappy_demos_synth_{time.strftime('%Y%m%d_%H%M%S')}.npz")
+
     env = FlappyEnv(shaping=False,
                     use_screencast=use_screencast,
                     use_state_wedge=True)
@@ -1508,6 +1537,7 @@ def record_demos_synth(target_transitions=50_000,
 
     online_bc = online_bc_weights is not None
     if online_bc:
+        _ensure_dir(_MODEL_DIR)
         bc_net = QNet()
         bc_opt = optim.Adam(bc_net.parameters(), lr=online_bc_lr)
         # Class-balanced sampling — each batch has equal jump / no-jump

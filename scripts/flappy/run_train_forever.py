@@ -17,10 +17,10 @@ for _d in _candidates:
         break
 
 import time
-from flappy_dqn import train, evaluate
+from flappy_dqn import train, evaluate, _MODEL_DIR, _DEMO_DIR
 
-WEIGHTS = "/tmp/flappy_qnet.pt"
-REPLAY  = "/tmp/flappy_replay.npz"
+WEIGHTS = str(_MODEL_DIR / "flappy_qnet.pt")
+REPLAY  = str(_DEMO_DIR / "flappy_replay.npz")
 EPS_PER_ROUND = 250
 EVAL_DURATION_S = 60          # longer eval => lower-variance plateau check
 PLATEAU_REL_TOL = 0.05        # stop if (cur - prev) / prev < this two times

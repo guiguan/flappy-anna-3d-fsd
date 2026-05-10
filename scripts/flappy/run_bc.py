@@ -12,9 +12,9 @@ for _d in _candidates:
         sys.path.insert(0, str(_d))
         break
 
-from flappy_dqn import behavior_clone, evaluate_endless, list_demo_paths
+from flappy_dqn import behavior_clone, evaluate_endless, list_demo_paths, _MODEL_DIR
 
-WEIGHTS = "/tmp/flappy_qnet_bc.pt"
+WEIGHTS = str(_MODEL_DIR / "flappy_qnet_bc.pt")
 
 # Train on every recorded session under data/training/. Each new run of
 # run_record_demos.py adds another timestamped .npz; this picks up all of

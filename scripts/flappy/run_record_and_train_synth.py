@@ -1,11 +1,12 @@
 """Generate synthetic-expert demos AND train BC online in the same loop.
 
 Drives the game with the forward-simulation expert (constants from
-constants.ts), records pixel transitions to a .npz, AND trains a QNet
-in parallel via class-balanced mini-batches drawn from a small ring
-buffer of recent (s, a) pairs. Snapshots every 10k transitions.
+constants.ts), records pixel transitions to a .npz under data/training/,
+AND trains a QNet in parallel via class-balanced mini-batches drawn from
+a small ring buffer of recent (s, a) pairs. Snapshots every 10k
+transitions to data/models/<weights>.10k.pt etc.
 
-The offline BC pipeline (run_bc.py) is the recommended path for the
+The offline BC pipeline (run_bc_synth.py) is the recommended path for the
 clean comparison against the human-BC baseline (same algorithm as the
 prior 11.6 s baseline). This online variant trades training control
 for fused recording-and-training, useful for prototyping continual-
@@ -22,13 +23,12 @@ for _d in _candidates:
         sys.path.insert(0, str(_d))
         break
 
-from flappy_dqn import record_demos_synth
+from flappy_dqn import record_demos_synth, _MODEL_DIR
 
 record_demos_synth(
     target_transitions=50_000,
-    output="/tmp/flappy_demos_synth_online.npz",
     expert_depth=8,
-    online_bc_weights="/tmp/flappy_qnet_bc_online.pt",
+    online_bc_weights=str(_MODEL_DIR / "flappy_qnet_bc_online.pt"),
     online_bc_lr=1e-3,
     online_bc_batch=64,
     online_bc_buffer=2000,

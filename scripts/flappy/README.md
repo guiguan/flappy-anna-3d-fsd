@@ -82,22 +82,26 @@ browser-harness -c "$(cat scripts/flappy/run_record_demos.py)"
 ## Artifact paths
 
 All run-time artifacts (weights, replays, eval traces, demo recordings)
-are large/binary and **not committed**. Demo recordings live under
-`data/training/` (which is repo-tracked as a directory via `.gitkeep`)
-so they survive across runs and across machine reboots — but the .npz
-files themselves are gitignored. Back them up manually to a separate
-location if you want them to travel with the codebase.
+are large/binary and **gitignored**. The directories `data/training/`
+and `data/models/` are repo-tracked via `.gitkeep` so the paths exist
+in fresh clones, but their contents are not. Back them up manually to
+travel them across machines.
 
 | path | written by | what |
 |---|---|---|
-| `<repo>/data/training/flappy_demos_<YYYYMMDD>_<HHMMSS>.npz` | `record_demos()` | human-played transitions, one auto-suffixed file per session (~250 MB / 5-min session, gitignored) |
-| `/tmp/flappy_qnet.pt` | `train()` | current weights (~900 KB) |
-| `/tmp/flappy_qnet_best.pt` | `run_train_safe.py` | best-avg-life weights, restored on regression-stop |
-| `/tmp/flappy_qnet_round{N}.pt` | `run_train_safe.py` | per-round snapshot |
-| `/tmp/flappy_replay.npz` | `train(replay_path=…)` | 10 k–20 k transitions, uint8 states (~565 MB / ~1.1 GB) |
-| `/tmp/flappy_opt.pt` | `train(optimizer_path=…)` | Adam moments |
-| `/tmp/flappy_*log*.csv` | `train()` | per-episode metrics |
-| `/tmp/flappy_*eval*.txt` | `evaluate()` | greedy rollout traces |
+| `<repo>/data/training/flappy_demos_<YYYYMMDD>_<HHMMSS>.npz` | `record_demos()` | human-played transitions, one auto-suffixed file per session (~250 MB / 5-min session) |
+| `<repo>/data/training/flappy_demos_synth_<YYYYMMDD>_<HHMMSS>.npz` | `record_demos_synth()` | synthetic-expert transitions (~2.8 GB / 50k transitions) |
+| `<repo>/data/training/flappy_replay*.npz` | `train(replay_path=…)` | 10 k–20 k transitions, uint8 states (~565 MB / ~1.1 GB) |
+| `<repo>/data/models/flappy_qnet.pt` | `train()` | current weights (~900 KB) |
+| `<repo>/data/models/flappy_qnet_bc.pt` | `behavior_clone()` | BC-trained weights |
+| `<repo>/data/models/flappy_qnet_bc_synth.pt` | `run_bc_synth.py` | BC trained on synth corpus |
+| `<repo>/data/models/flappy_qnet_bc_online.pt` | `run_record_and_train_synth.py` | online-BC weights from fused recording-and-training |
+| `<repo>/data/models/flappy_qnet_best.pt` | `run_train_safe.py` | best-avg-life weights, restored on regression-stop |
+| `<repo>/data/models/flappy_qnet_round{N}.pt` | `run_train_safe.py` | per-round snapshot |
+| `<repo>/data/models/flappy_qnet_dqfd*.pt` | `run_dqfd.py` | DQfD weights + per-round snapshots |
+| `<repo>/data/models/flappy_opt*.pt` | `train(optimizer_path=…)` | Adam moments |
+| `/tmp/flappy_*log*.csv` | `train()` | per-episode metrics (ephemeral) |
+| `/tmp/flappy_*eval*.txt` | `evaluate()` | greedy rollout traces (ephemeral) |
 
 ## Reward signal
 
