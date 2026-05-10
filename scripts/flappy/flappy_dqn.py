@@ -404,13 +404,22 @@ def _pick_device():
 
 
 class QNet(nn.Module):
+    """Standard Atari-DQN architecture (Mnih et al. 2015): 32→64→64 conv
+    channels, 512-unit fc layer, ~1.68M params. Original repo used a
+    half-width version (16→32→32, fc 128, ~222K params) which trained
+    faster but plateaued at val_jP=24% — i.e. it found the right *jump
+    timing* (recall 87 %) but couldn't learn *when not to jump*
+    (precision 24 %). The bigger network gives the convnet enough
+    capacity to disambiguate jump-needed from no-jump-needed pixel
+    states, which is the failure mode that capped BC at ~10 s avg life."""
+
     def __init__(self, n_actions=2, in_channels=FRAME_STACK):
         super().__init__()
-        self.conv1 = nn.Conv2d(in_channels, 16, kernel_size=8, stride=4)
-        self.conv2 = nn.Conv2d(16, 32, kernel_size=4, stride=2)
-        self.conv3 = nn.Conv2d(32, 32, kernel_size=3, stride=1)
-        self.fc1   = nn.Linear(32 * 7 * 7, 128)
-        self.fc2   = nn.Linear(128, n_actions)
+        self.conv1 = nn.Conv2d(in_channels, 32, kernel_size=8, stride=4)
+        self.conv2 = nn.Conv2d(32, 64, kernel_size=4, stride=2)
+        self.conv3 = nn.Conv2d(64, 64, kernel_size=3, stride=1)
+        self.fc1   = nn.Linear(64 * 7 * 7, 512)
+        self.fc2   = nn.Linear(512, n_actions)
 
     def forward(self, x):
         x = F.relu(self.conv1(x))

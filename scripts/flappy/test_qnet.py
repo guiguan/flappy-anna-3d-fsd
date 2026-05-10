@@ -19,7 +19,8 @@ from flappy_dqn import QNet
 net = QNet()
 n_params = sum(p.numel() for p in net.parameters())
 print(f"params={n_params}")
-assert 200_000 < n_params < 250_000, f"unexpected param count {n_params}"
+# Standard Atari-DQN architecture: 32→64→64 conv + 512 fc → ~1.68M params.
+assert 1_500_000 < n_params < 1_800_000, f"unexpected param count {n_params}"
 
 # Forward
 x = torch.randn(7, 4, 84, 84)
