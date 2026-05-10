@@ -1565,6 +1565,54 @@ def _tree_score(s, depth):
 _EXPERT_LAG_COMPENSATION_S = 0.0   # disabled by default — empirically regresses
 
 
+def _expert_action_curve_follow(state, max_plan_horizon_s=1.5):
+    """Physics-direct expert (no tree search). Walk through upcoming
+    obstacles in time order; for each that's within
+    `max_plan_horizon_s` seconds away, project Anna's free-fall
+    trajectory to it and jump if she'd undershoot the gap's bottom
+    safety margin. Skips far-future obstacles whose 'reachability'
+    can't be improved by jumping now (the +5 jump impulse dissipates
+    in ~1 s at terminal velocity, so jumping 3 s in advance wastes it).
+
+    The single-obstacle horizon naturally degrades to 'pass the
+    immediate gap' which is fine — by the time obstacle 1 is passed,
+    obstacle 2 is the new immediate one and the controller plans for it.
+    Closer obstacles get checked first; the first one needing a jump
+    short-circuits the search.
+    """
+    if state is None or state.get("mode") != 1:
+        return 0
+    pY = float(state["playerY"])
+    vY = float(state.get("playerVelocityY") or 0.0)
+    pX = float(state.get("worldOffset") or 0.0)
+    obstacles = state.get("obstacles") or []
+    ahead = sorted(
+        [(float(o["x"]), float(o["gapCenterY"]))
+         for o in obstacles if float(o["x"]) >= pX],
+        key=lambda o: o[0],
+    )
+    if not ahead:
+        if pY < 4.0 and vY < 0.0:
+            return 1
+        return 0
+    for nx, ng in ahead:
+        tau = max(0.0, (nx - pX) / _SCROLL_SPEED)
+        if tau > max_plan_horizon_s:
+            break  # too far ahead — jump impulse wouldn't reach
+        py_at_nx = _project_freefall(pY, vY, tau)
+        # Use vY at the obstacle (after free-fall projection) for the
+        # rotation-aware margin — Anna's tilt at the gap is what matters
+        # for collision, not her tilt right now.
+        if vY <= -_MAX_FALL_SPEED:
+            vY_at_nx = -_MAX_FALL_SPEED
+        else:
+            vY_at_nx = max(vY + _GRAVITY * tau, -_MAX_FALL_SPEED)
+        safe_bot = ng - _y_gap_bot(vY_at_nx) + 0.3
+        if py_at_nx < safe_bot:
+            return 1   # would undershoot this gap — jump now
+    return 0
+
+
 def _synthetic_expert_action(state, depth=_EXPERT_TREE_DEPTH,
                              lag_s=_EXPERT_LAG_COMPENSATION_S):
     """Forward-simulation expert action (0=no-op, 1=jump). Reads
