@@ -53,8 +53,13 @@ browser-harness -c 'cdp("Emulation.clearDeviceMetricsOverride")'
   - `run_record_and_train_synth.py` — same as above, but also trains a
     QNet online during recording (class-balanced mini-batches from a
     ring buffer); saves to `/tmp/flappy_qnet_bc_online.pt`
-  - `run_bc_synth.py` — BC trained on the synthetic-expert corpus; saves
-    to `/tmp/flappy_qnet_bc_synth.pt`
+  - `run_bc_synth.py` — BC trained on the latest synth-expert corpus;
+    saves to `data/models/flappy_qnet_bc_synth.pt`
+  - `run_bc_combined.py` — BC trained on the union of all human
+    sessions + the latest synth corpus; tests whether mixing
+    high-quality expert labels with diverse human-style coverage
+    beats either source alone. Saves to
+    `data/models/flappy_qnet_bc_combined.pt`
 - **Tests** (`test_*.py`):
   - `test_env.py`, `test_qnet.py`, `test_replay.py` — unit smoke tests
   - `test_integration.py` — env + replay + qnet end-to-end
@@ -95,6 +100,7 @@ travel them across machines.
 | `<repo>/data/models/flappy_qnet.pt` | `train()` | current weights (~900 KB) |
 | `<repo>/data/models/flappy_qnet_bc.pt` | `behavior_clone()` | BC-trained weights |
 | `<repo>/data/models/flappy_qnet_bc_synth.pt` | `run_bc_synth.py` | BC trained on synth corpus |
+| `<repo>/data/models/flappy_qnet_bc_combined.pt` | `run_bc_combined.py` | BC trained on human + synth combined |
 | `<repo>/data/models/flappy_qnet_bc_online.pt` | `run_record_and_train_synth.py` | online-BC weights from fused recording-and-training |
 | `<repo>/data/models/flappy_qnet_best.pt` | `run_train_safe.py` | best-avg-life weights, restored on regression-stop |
 | `<repo>/data/models/flappy_qnet_round{N}.pt` | `run_train_safe.py` | per-round snapshot |
