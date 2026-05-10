@@ -1,16 +1,22 @@
-"""DQfD-style RL fine-tune from BC weights.
+"""DQfD-style RL fine-tune from synth-BC weights.
 
-Starts from data/models/flappy_qnet_bc.pt (the behavior-cloned policy
-that evaluates to ~11.6 s avg life) and runs RL with:
-  * Demos PINNED in the replay buffer — they appear in 25% of every gradient
-    batch and are NEVER evicted, so the BC behavior is constantly reinforced
-    no matter how much self-play accumulates.
-  * Low ε (0.10 -> 0.02 over 1500 steps) — we're already near a good policy,
-    just want corrective experience for off-distribution states.
-  * Low lr (1e-5) — small, stable updates so the BC policy isn't immediately
-    overwritten.
-  * Per-round snapshots, best-tracking, regression-stop (same safeguards as
-    run_train_safe.py).
+Starts from data/models/flappy_qnet_bc_synth.pt (BC trained on the
+synthetic-expert corpus, ~10.5 s avg life as of latest eval) and runs
+RL fine-tuning with:
+  * Synth corpus PINNED in the replay buffer — appears in 25% of every
+    gradient batch and is NEVER evicted, so the BC behavior is
+    constantly reinforced no matter how much self-play accumulates.
+  * Low ε (0.10 -> 0.02 over 1500 steps) — we're already near a good
+    policy, just want corrective experience for off-distribution states.
+  * Low lr (1e-5) — small, stable updates so the BC policy isn't
+    immediately overwritten.
+  * Per-round snapshots, best-tracking, regression-stop (same
+    safeguards as run_train_safe.py).
+
+Targets the BC-vs-expert distribution-shift gap: the synth expert
+plays ~39 s avg, BC imitates it at ~10 s. RL fine-tuning lets the
+agent visit non-expert states under reward signal, exactly the
+correction BC can't do via pure imitation.
 """
 import sys, pathlib
 _here = pathlib.Path(globals().get("__file__", "<exec>"))
@@ -24,17 +30,18 @@ for _d in _candidates:
         break
 
 import os, shutil, time
-from flappy_dqn import (train, evaluate, list_demo_paths,
-                        _MODEL_DIR, _DEMO_DIR)
+from flappy_dqn import (train, evaluate, _MODEL_DIR, _DEMO_DIR)
 
 WEIGHTS       = str(_MODEL_DIR / "flappy_qnet_dqfd.pt")
 WEIGHTS_BEST  = str(_MODEL_DIR / "flappy_qnet_dqfd_best.pt")
-WEIGHTS_INIT  = str(_MODEL_DIR / "flappy_qnet_bc.pt")
+WEIGHTS_INIT  = str(_MODEL_DIR / "flappy_qnet_bc_synth.pt")   # synth-BC baseline
 REPLAY        = str(_DEMO_DIR / "flappy_replay_dqfd.npz")
 OPT_STATE     = str(_MODEL_DIR / "flappy_opt_dqfd.pt")
-# Most-recent demo recording in data/training/.
-_demo_paths   = list_demo_paths()
-DEMOS         = _demo_paths[-1] if _demo_paths else None
+# Pin the LATEST synth corpus (parallel-recording produces the largest
+# / most diverse one). list_demo_paths() filters out synth, so glob
+# directly here.
+_synth_paths  = sorted(_DEMO_DIR.glob("flappy_demos_synth_*.npz"))
+DEMOS         = str(_synth_paths[-1]) if _synth_paths else None
 
 EPS_PER_ROUND          = 200
 EVAL_DURATION_S        = 60
@@ -50,9 +57,10 @@ for p in _MODEL_DIR.glob("flappy_qnet_dqfd_round*.pt"):
     p.unlink(); print(f"removed {p}")
 
 assert os.path.exists(WEIGHTS_INIT), \
-    f"BC init weights not found at {WEIGHTS_INIT} — run run_bc.py first"
+    f"BC init weights not found at {WEIGHTS_INIT} — run run_bc_synth.py first"
 assert DEMOS is not None and os.path.exists(DEMOS), \
-    f"demos not found in {_DEMO_DIR} — run run_record_demos.py first"
+    f"synth corpus not found in {_DEMO_DIR} — run "
+    "run_record_demos_synth_parallel.py first"
 
 best_avg_s = 0.0
 best_round = -1
