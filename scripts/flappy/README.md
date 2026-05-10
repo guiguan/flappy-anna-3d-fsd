@@ -49,7 +49,15 @@ browser-harness -c 'cdp("Emulation.clearDeviceMetricsOverride")'
   - `run_record_demos.py` — record human demos; saves to `/tmp/flappy_demos.npz`
   - `run_record_demos_synth.py` — record synthetic-expert demos via the
     wedge oracle (`window.__agentState`); saves to
-    `/tmp/flappy_demos_synth.npz` in the same format as human demos
+    `data/training/flappy_demos_synth_<TS>.npz`
+  - `run_record_demos_synth_parallel.py` — same as above but spawns 4
+    independent Chrome processes on debug ports 9300-9303 and runs
+    recording in parallel. ~4x speedup; per-Chrome `Math.random()`
+    seeds give a *more diverse* corpus at the same total size, which
+    is what BC actually needs (single-Chrome v5 had only 128
+    episodes; parallel gives ~4x that). Per-worker files saved as
+    `flappy_synth_part_<TS>_w<N>.npz`, merged into
+    `flappy_demos_synth_<TS>.npz`
   - `run_record_and_train_synth.py` — same as above, but also trains a
     QNet online during recording (class-balanced mini-batches from a
     ring buffer); saves to `/tmp/flappy_qnet_bc_online.pt`
