@@ -1543,10 +1543,16 @@ def record_demos_synth(target_transitions=50_000,
                        use_screencast=True,
                        report_every_s=15.0,
                        online_bc_weights=None,
+                       online_bc_init_weights=None,
                        online_bc_lr=1e-3,
                        online_bc_batch=64,
                        online_bc_buffer=2000,
-                       online_bc_step_every=1):
+                       online_bc_step_every=1,
+                       online_bc_val_every_nth=10,
+                       online_bc_val_eval_every=200,
+                       online_bc_dagger=False,
+                       online_bc_dagger_warmup_steps=2000,
+                       online_bc_dagger_mix_decay=10000):
     """Generate synthetic-expert demos by driving FlappyEnv with
     `_synthetic_expert_action`. Records pixel transitions in the same .npz
     format as `record_demos`, so `behavior_clone(demos_path=...)` consumes
@@ -1568,6 +1574,26 @@ def record_demos_synth(target_transitions=50_000,
     the natural ~5% jump rate). One gradient step per agent decision by
     default. Weights are saved at the end and snapshotted every 10k
     transitions to {weights}.10k.pt, {weights}.20k.pt, etc.
+
+    `online_bc_init_weights` warm-starts the QNet from an existing
+    .pt checkpoint (useful for DAgger continuation from offline BC).
+
+    Online overfit/underfit monitoring: every `online_bc_val_every_nth`
+    incoming (state, label) pair is held out for a val pool (never used
+    for training). Every `online_bc_val_eval_every` gradient steps the
+    full val pool is forward-passed and val_loss / val_acc / val_jR /
+    val_jP are logged alongside the running train loss. Underfit if both
+    losses stay high, overfit if train << val, healthy if they converge.
+
+    DAgger mode (if `online_bc_dagger=True`): after
+    `online_bc_dagger_warmup_steps` training steps, the agent starts
+    using the BC network's action to drive the game, with a linearly
+    decaying mix probability β (1.0 → 0.0 over `online_bc_dagger_mix_decay`
+    additional steps) of falling back to the expert action. The expert
+    is ALWAYS queried for the *label* — DAgger trains on (BC's visited
+    states, expert's actions), which is what closes the BC distribution-
+    shift gap. The replay buffer (.npz) records the action that was
+    actually applied to the game.
     """
     import sys as _s
     _s.stdout.reconfigure(line_buffering=True)
@@ -1586,13 +1612,27 @@ def record_demos_synth(target_transitions=50_000,
         _ensure_dir(_MODEL_DIR)
         bc_device = _pick_device()
         bc_net = QNet().to(bc_device)
+        if online_bc_init_weights is not None:
+            bc_net.load_state_dict(
+                torch.load(online_bc_init_weights, map_location=bc_device)
+            )
+            print(f"  online BC: warm-started from {online_bc_init_weights}")
         bc_opt = optim.Adam(bc_net.parameters(), lr=online_bc_lr)
         # Class-balanced sampling — each batch has equal jump / no-jump
         # samples so the loss isn't dominated by the 95% no-jump frames.
         jump_buf   = deque(maxlen=online_bc_buffer)
         nojump_buf = deque(maxlen=online_bc_buffer)
+        # Held-out val pool for overfit/underfit detection. Never trained
+        # on; periodically forward-passed for val_loss / val_acc.
+        val_states  = deque(maxlen=online_bc_buffer)
+        val_actions = deque(maxlen=online_bc_buffer)
         bc_step_count = 0
+        sample_count = 0       # counts EVERY incoming (s, a), train+val
         last_loss = float("nan")
+        last_val_loss = float("nan")
+        last_val_acc = float("nan")
+        last_val_jR = float("nan")
+        last_val_jP = float("nan")
         next_snapshot = 10_000
 
     print(f"\n=== SYNTHETIC-EXPERT DEMO RECORDING ===")
@@ -1603,6 +1643,11 @@ def record_demos_synth(target_transitions=50_000,
         print(f"  online BC weights:  {online_bc_weights}")
         print(f"    lr={online_bc_lr}  batch={online_bc_batch}  "
               f"buffer={online_bc_buffer}/class  step_every={online_bc_step_every}")
+        if online_bc_dagger:
+            print(f"    DAgger: warmup={online_bc_dagger_warmup_steps}  "
+                  f"mix_decay={online_bc_dagger_mix_decay}")
+        if online_bc_init_weights:
+            print(f"    warm-start: {online_bc_init_weights}")
 
     s = env.reset()
     cur_run = 0
@@ -1614,19 +1659,42 @@ def record_demos_synth(target_transitions=50_000,
             if max_duration_s is not None and time.time() - t_start >= max_duration_s:
                 print(f"  hit max_duration_s={max_duration_s}, stopping early")
                 break
-            a = _synthetic_expert_action(_agent_state(), depth=expert_depth)
-            s2, r, done = env.step(a)
-            rb.push(s, a, r, s2, done)
+            # Always compute the expert action — it's the LABEL in DAgger
+            # (and the action when not in DAgger mode).
+            a_expert = _synthetic_expert_action(_agent_state(), depth=expert_depth)
+
+            # Decide which action to APPLY to the game.
+            a_apply = a_expert
+            if online_bc and online_bc_dagger \
+               and bc_step_count > online_bc_dagger_warmup_steps:
+                with torch.no_grad():
+                    bc_net.eval()
+                    qv = bc_net(torch.from_numpy(s).unsqueeze(0).to(bc_device))
+                    a_bc = int(qv.argmax(dim=1).item())
+                steps_past_warmup = bc_step_count - online_bc_dagger_warmup_steps
+                beta = max(0.0, 1.0 - steps_past_warmup / online_bc_dagger_mix_decay)
+                a_apply = a_expert if random.random() < beta else a_bc
+
+            s2, r, done = env.step(a_apply)
+            rb.push(s, a_apply, r, s2, done)   # replay reflects what was DONE
             cur_run += 1
 
             if online_bc:
-                # Add to the appropriate per-class ring buffer. We hold a
-                # tensor of the float32 frame stack (no copy in PyTorch).
                 s_tensor = torch.from_numpy(s)
-                if a == 1:
-                    jump_buf.append(s_tensor)
+                # Reserve every Nth incoming (s, expert_label) for the
+                # held-out val pool — never used for training, only for
+                # periodic over/underfit detection.
+                if sample_count % online_bc_val_every_nth == 0:
+                    val_states.append(s_tensor)
+                    val_actions.append(a_expert)
                 else:
-                    nojump_buf.append(s_tensor)
+                    # Train pool: class-balanced ring buffers, label = expert.
+                    if a_expert == 1:
+                        jump_buf.append(s_tensor)
+                    else:
+                        nojump_buf.append(s_tensor)
+                sample_count += 1
+
                 # Class-balanced gradient step when both buffers have
                 # enough samples for a half-batch.
                 half = online_bc_batch // 2
@@ -1652,6 +1720,26 @@ def record_demos_synth(target_transitions=50_000,
                     bc_opt.step()
                     last_loss = loss.item()
                     bc_step_count += 1
+
+                    # Periodic val-set forward pass for overfit detection.
+                    if (bc_step_count % online_bc_val_eval_every == 0
+                        and len(val_states) >= half):
+                        with torch.no_grad():
+                            bc_net.eval()
+                            v_s = torch.stack(list(val_states)).to(bc_device)
+                            v_a = torch.tensor(list(val_actions),
+                                               dtype=torch.int64, device=bc_device)
+                            v_logits = bc_net(v_s)
+                            last_val_loss = float(
+                                F.cross_entropy(v_logits, v_a).item()
+                            )
+                            v_pred = v_logits.argmax(dim=1)
+                            last_val_acc = float((v_pred == v_a).float().mean().item())
+                            n_jump = int(v_a.sum().item())
+                            n_pred_jump = int((v_pred == 1).sum().item())
+                            tp_jump = int(((v_pred == 1) & (v_a == 1)).sum().item())
+                            last_val_jR = float(tp_jump / max(n_jump, 1))
+                            last_val_jP = float(tp_jump / max(n_pred_jump, 1))
                 # Periodic snapshot.
                 if len(rb) >= next_snapshot:
                     snap_path = f"{online_bc_weights}.{next_snapshot // 1000}k.pt"
@@ -1665,7 +1753,12 @@ def record_demos_synth(target_transitions=50_000,
             if done:
                 n_episodes += 1
                 elapsed = time.time() - t_start
-                bc_str = f"  bc_loss={last_loss:.3f}" if online_bc else ""
+                bc_str = ""
+                if online_bc:
+                    bc_str = (f"  bc_loss={last_loss:.3f} "
+                              f"val={last_val_loss:.3f} "
+                              f"val_acc={100*last_val_acc:.0f}% "
+                              f"jR={100*last_val_jR:.0f}% jP={100*last_val_jP:.0f}%")
                 print(f"  [{elapsed:6.1f}s] episode {n_episodes}: "
                       f"{cur_run} steps (~{0.1*cur_run:.1f}s)  "
                       f"total={len(rb)}/{target_transitions}{bc_str}")
@@ -1675,7 +1768,21 @@ def record_demos_synth(target_transitions=50_000,
                 s = s2
             now = time.time()
             if now - last_report >= report_every_s:
-                bc_str = f"  bc_loss={last_loss:.3f} bc_steps={bc_step_count}" if online_bc else ""
+                bc_str = ""
+                if online_bc:
+                    # train-vs-val gap is the over/underfit signal:
+                    #   train << val  → overfit
+                    #   both high     → underfit
+                    #   converging    → healthy
+                    bc_str = (f"  bc_steps={bc_step_count} "
+                              f"train={last_loss:.3f} val={last_val_loss:.3f} "
+                              f"val_acc={100*last_val_acc:.0f}% "
+                              f"jR={100*last_val_jR:.0f}% jP={100*last_val_jP:.0f}%")
+                    if online_bc_dagger and bc_step_count > online_bc_dagger_warmup_steps:
+                        beta = max(0.0,
+                                   1.0 - (bc_step_count - online_bc_dagger_warmup_steps)
+                                         / online_bc_dagger_mix_decay)
+                        bc_str += f" β={beta:.2f}"
                 print(f"  [{now-t_start:6.1f}s] tuples={len(rb)}  "
                       f"episodes={n_episodes}  current_run={cur_run}{bc_str}")
                 last_report = now
