@@ -1150,12 +1150,14 @@ def _ensure_dir(p):
 
 def list_demo_paths():
     """Return sorted absolute paths of all human-recorded demo .npz files
-    under data/training/. Empty list if none have been recorded yet.
-    Sorted lexicographically, which (because the filenames embed
-    YYYYMMDD_HHMMSS) is also chronological order."""
+    under data/training/. Synth-corpus files (which start with
+    flappy_demos_synth_) are excluded. Empty list if none have been
+    recorded yet. Sorted lexicographically (= chronological because
+    filenames embed YYYYMMDD_HHMMSS)."""
     if not _DEMO_DIR.exists():
         return []
-    return sorted(str(p) for p in _DEMO_DIR.glob("flappy_demos_*.npz"))
+    return sorted(str(p) for p in _DEMO_DIR.glob("flappy_demos_*.npz")
+                  if "synth" not in p.stem)
 
 
 def record_demos(duration_s=300, output=None, every_nth_frame=6):
