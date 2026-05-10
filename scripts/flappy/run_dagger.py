@@ -48,6 +48,8 @@ record_demos_synth(
     online_bc_step_every=1,
     online_bc_val_every_nth=10,
     online_bc_val_eval_every=200,
+    online_bc_weight_decay=1e-4,              # phase 2A: regularize fine-tune
+    online_bc_augment_strong=True,            # phase 2A: stronger pixel-shift + dropout
     online_bc_dagger=True,
     online_bc_dagger_warmup_steps=2000,       # expert-driven warmup before BC takes over
     online_bc_dagger_mix_decay=20_000,        # β: 1.0 → 0.0 over 20k more steps

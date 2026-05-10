@@ -36,6 +36,8 @@ behavior_clone(
     lr=1e-3,
     val_frac=0.10,
     patience=15,
+    weight_decay=1e-4,    # phase 2A: regularize against the 1.69M-param overfit
+    augment_strong=True,  # phase 2A: wider shifts + 3% pixel dropout
 )
 
 print("\n--- Greedy eval on BC-synth weights (5 min, screencast) ---")

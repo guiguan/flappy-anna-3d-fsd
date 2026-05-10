@@ -1023,17 +1023,21 @@ def _bc_health_status(train_loss, val_loss, val_acc):
     return "converging"
 
 
-def _augment_batch(x, brightness_max=0.10, shift_w_max=3, shift_h_max=2):
+def _augment_batch(x, brightness_max=0.10, shift_w_max=3, shift_h_max=2,
+                   pixel_dropout=0.0):
     """Cheap input augmentation for BC: per-sample brightness jitter +
-    per-batch integer pixel shift (zero-padded). Expects (B, C, H, W)
-    float32 tensor in [0, 1]; returns same shape, also in [0, 1].
+    per-batch integer pixel shift (zero-padded) + optional pixel dropout.
+    Expects (B, C, H, W) float32 tensor in [0, 1]; returns same shape.
 
     Why this set: brightness jitter teaches invariance to subtle screen
     lighting/contrast changes (cheap, near-free). Pixel shift artificially
     expands the spatial state distribution — Anna's pixel position is
     perfectly stable in stable-cruise frames, so shifting nudges the
     network toward "the gap is at any horizontal/vertical pixel" rather
-    than memorizing a specific cruise altitude."""
+    than memorizing a specific cruise altitude. Pixel dropout (default
+    off) zeros a random fraction of pixels per batch as a stronger
+    regularizer when the network is overfitting to specific texture
+    patterns."""
     B = x.size(0)
     delta = (torch.rand(B, 1, 1, 1, device=x.device) - 0.5) * (2 * brightness_max)
     x = (x + delta).clamp(0.0, 1.0)
@@ -1045,14 +1049,30 @@ def _augment_batch(x, brightness_max=0.10, shift_w_max=3, shift_h_max=2):
         elif sw < 0: x[..., :, sw:] = 0.0
         if sh > 0:   x[..., :sh, :] = 0.0
         elif sh < 0: x[..., sh:, :] = 0.0
+    if pixel_dropout > 0.0:
+        mask = (torch.rand_like(x) >= pixel_dropout).to(x.dtype)
+        x = x * mask
     return x
+
+
+# Stronger augmentation knobs for the regularized BC / DAgger pipeline.
+# Used when augment_strong=True is passed to behavior_clone /
+# record_demos_synth — wider shifts and 3% pixel dropout fight overfit
+# at the bigger 1.69M-param Atari-DQN architecture.
+_AUG_STRONG_KWARGS = {
+    "brightness_max": 0.12,
+    "shift_w_max":    5,
+    "shift_h_max":    3,
+    "pixel_dropout":  0.03,
+}
 
 
 def behavior_clone(demos_path=None,
                    weights_path=None,
                    epochs=30, batch_size=64, lr=1e-3, val_frac=0.1,
                    patience=0,
-                   max_per_run=500, augment=True):
+                   max_per_run=500, augment=True,
+                   augment_strong=False, weight_decay=0.0):
     """Supervised cross-entropy training of QNet on (state, action) pairs from
     human demos. The QNet's two output logits are interpreted as
     P(no_jump) / P(jump). Class weighting handles the strong jump-imbalance
@@ -1139,7 +1159,9 @@ def behavior_clone(demos_path=None,
     print(f"  class weight for 'jump': {pos_weight:.2f}")
 
     net = QNet().to(device)
-    opt = optim.Adam(net.parameters(), lr=lr)
+    opt = optim.Adam(net.parameters(), lr=lr, weight_decay=weight_decay)
+    aug_kwargs = _AUG_STRONG_KWARGS if augment_strong else {}
+    print(f"  weight_decay={weight_decay}  augment_strong={augment_strong}")
 
     def _full_pred(s_cpu, chunk=1024):
         """Forward `s_cpu` through the net in chunks, return predictions on CPU.
@@ -1163,7 +1185,7 @@ def behavior_clone(demos_path=None,
             batch = s_train[idx].to(device, non_blocking=True)
             a_b = a_train[idx].to(device, non_blocking=True)
             if augment:
-                batch = _augment_batch(batch)
+                batch = _augment_batch(batch, **aug_kwargs)
             logits = net(batch)
             loss = F.cross_entropy(logits, a_b, weight=weights)
             opt.zero_grad()
@@ -1675,6 +1697,8 @@ def record_demos_synth(target_transitions=50_000,
                        online_bc_step_every=1,
                        online_bc_val_every_nth=10,
                        online_bc_val_eval_every=200,
+                       online_bc_weight_decay=0.0,
+                       online_bc_augment_strong=False,
                        online_bc_dagger=False,
                        online_bc_dagger_warmup_steps=2000,
                        online_bc_dagger_mix_decay=10000):
@@ -1743,7 +1767,9 @@ def record_demos_synth(target_transitions=50_000,
                 torch.load(online_bc_init_weights, map_location=bc_device)
             )
             print(f"  online BC: warm-started from {online_bc_init_weights}")
-        bc_opt = optim.Adam(bc_net.parameters(), lr=online_bc_lr)
+        bc_opt = optim.Adam(bc_net.parameters(), lr=online_bc_lr,
+                            weight_decay=online_bc_weight_decay)
+        online_bc_aug_kwargs = _AUG_STRONG_KWARGS if online_bc_augment_strong else {}
         # Class-balanced sampling — each batch has equal jump / no-jump
         # samples so the loss isn't dominated by the 95% no-jump frames.
         jump_buf   = deque(maxlen=online_bc_buffer)
@@ -1872,7 +1898,7 @@ def record_demos_synth(target_transitions=50_000,
                         [1] * half + [0] * half, dtype=torch.int64,
                         device=bc_device,
                     )
-                    s_batch = _augment_batch(s_batch)
+                    s_batch = _augment_batch(s_batch, **online_bc_aug_kwargs)
                     bc_net.train()
                     logits = bc_net(s_batch)
                     loss = F.cross_entropy(logits, a_batch)
