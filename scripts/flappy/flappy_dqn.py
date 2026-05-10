@@ -1587,6 +1587,125 @@ def _tree_score(s, depth):
 _EXPERT_LAG_COMPENSATION_S = 0.0   # disabled by default — empirically regresses
 
 
+# ============================================================================
+# GPU-vectorized expert (Phase 1: same depth-8 brute-force search as the CPU
+# version, just batched onto the device). Phase 2 (extend to depth=30 with
+# beam search) is built on top of this.
+# ============================================================================
+
+def _sim_frame_v(states, jumps, obstacles):
+    """Vectorized single-frame physics step.
+
+    states:    (B, 3) tensor — columns: pY, vY, pX
+    jumps:     (B,)   bool tensor — apply +5 vY this frame
+    obstacles: (M, 2) tensor — columns: ox, gap_y; shared across all B states
+
+    Returns:
+        new_states: (B, 3) with updated pY, vY, pX
+        alive:      (B,)   bool — False if this frame killed the state
+                                (out of bounds or pillar AABB collision)
+    """
+    pY = states[:, 0]
+    vY = states[:, 1]
+    pX = states[:, 2]
+    # Jump (sets vY = +5) precedes the gravity tick, matching the game's
+    # gameState.ts:  jumpStarted -> vY := JUMP_VELOCITY; vY += g*dt; clamp; pY += vY*dt.
+    vY = torch.where(jumps, torch.full_like(vY, _JUMP_VELOCITY), vY)
+    vY = vY + _GRAVITY * _DT_FRAME
+    vY = torch.clamp(vY, -_MAX_FALL_SPEED, _MAX_FALL_SPEED)
+    pY = pY + vY * _DT_FRAME
+    pX = pX + _SCROLL_SPEED * _DT_FRAME
+    alive = (pY > _GROUND_Y) & (pY < _CEILING_Y)
+    if obstacles.shape[0] > 0:
+        ox = obstacles[:, 0]   # (M,)
+        gY = obstacles[:, 1]   # (M,)
+        dx = pX.unsqueeze(1) - ox.unsqueeze(0)                              # (B, M)
+        in_overlap = (dx > -_X_OVERLAP_DIST) & (dx < _X_OVERLAP_DIST)       # (B, M)
+        abs_vY = vY.abs()                                                   # (B,)
+        top_margin = (_Y_GAP_TOP_BASE
+                      - _ROTATION_GROWTH * abs_vY / _MAX_FALL_SPEED)        # (B,)
+        bot_margin = (_Y_GAP_BOT_BASE
+                      - _ROTATION_GROWTH * abs_vY / _MAX_FALL_SPEED)        # (B,)
+        py_b   = pY.unsqueeze(1)                                            # (B, 1)
+        gY_m   = gY.unsqueeze(0)                                            # (1, M)
+        top_bm = top_margin.unsqueeze(1)                                    # (B, 1)
+        bot_bm = bot_margin.unsqueeze(1)                                    # (B, 1)
+        unsafe = ((py_b > gY_m + top_bm) | (py_b < gY_m - bot_bm)) & in_overlap
+        alive = alive & ~unsafe.any(dim=1)
+    return torch.stack([pY, vY, pX], dim=1), alive
+
+
+def _sim_agent_step_v(states, actions, obstacles, frames=_FRAMES_PER_AGENT_STEP):
+    """Vectorized agent decision: action -> jump on frame 0 only,
+    then `frames-1` no-input frames. Aliveness aggregates across frames."""
+    B = states.shape[0]
+    alive = torch.ones(B, dtype=torch.bool, device=states.device)
+    actions_b = actions.bool()
+    no_jump = torch.zeros(B, dtype=torch.bool, device=states.device)
+    for f in range(frames):
+        jumps = actions_b if f == 0 else no_jump
+        states, frame_alive = _sim_frame_v(states, jumps, obstacles)
+        alive = alive & frame_alive
+    return states, alive
+
+
+def _leaf_score_v(states, obstacles):
+    """Vectorized leaf score — bound margin + negative gap distance."""
+    pY = states[:, 0]
+    pX = states[:, 2]
+    bound_margin = torch.minimum(_CEILING_Y - pY, pY - _GROUND_Y)
+    if obstacles.shape[0] == 0:
+        return bound_margin * 0.1
+    ox = obstacles[:, 0]
+    gY = obstacles[:, 1]
+    is_ahead = ox.unsqueeze(0) > pX.unsqueeze(1)                            # (B, M)
+    masked_ox = torch.where(is_ahead, ox.unsqueeze(0).expand_as(is_ahead),
+                            torch.full_like(is_ahead, float("inf"), dtype=ox.dtype))
+    argmin_idx = masked_ox.argmin(dim=1)                                    # (B,)
+    has_ahead = is_ahead.any(dim=1)                                         # (B,)
+    next_gap_y = gY[argmin_idx]                                             # (B,)
+    err = torch.where(has_ahead, (pY - next_gap_y).abs(), torch.zeros_like(pY))
+    return bound_margin * 0.1 - err
+
+
+def _synthetic_expert_action_gpu(state, depth=_EXPERT_TREE_DEPTH,
+                                 device=None):
+    """GPU-vectorized depth-D brute-force tree search. Same algorithm and
+    leaf score as `_synthetic_expert_action` but expands all 2^D leaves
+    in parallel as a (2^D, 3) tensor — physics + collision + leaf score
+    are tensor ops with no Python recursion."""
+    if state is None or state.get("mode") != 1:
+        return 0
+    if device is None:
+        device = _pick_device()
+    pY = float(state["playerY"])
+    vY = float(state.get("playerVelocityY") or 0.0)
+    pX = float(state.get("worldOffset") or 0.0)
+    obs_list = state.get("obstacles") or []
+    obs_tensor = torch.tensor(
+        [[float(o["x"]), float(o["gapCenterY"])] for o in obs_list],
+        dtype=torch.float32, device=device,
+    ).reshape(-1, 2)
+    states = torch.tensor([[pY, vY, pX]], dtype=torch.float32, device=device)
+    alive = torch.ones(1, dtype=torch.bool, device=device)
+    for _d in range(depth):
+        B = states.shape[0]
+        # Branch: each survivor spawns two children; row 2k = action 0, 2k+1 = action 1.
+        # repeat_interleave(2) gives [s0,s0,s1,s1,...]; alternating actions match.
+        states  = states.repeat_interleave(2, dim=0)
+        alive   = alive.repeat_interleave(2)
+        actions = torch.tensor([0, 1] * B, dtype=torch.int64, device=device)
+        states, step_alive = _sim_agent_step_v(states, actions, obs_tensor)
+        alive = alive & step_alive
+    scores = _leaf_score_v(states, obs_tensor)
+    # Dead leaves get -inf so the argmax skips them.
+    scores = torch.where(alive, scores, torch.full_like(scores, -1e9))
+    # First-action assignment (see comment above): leaves [0, 2^(D-1)) had
+    # first action 0; leaves [2^(D-1), 2^D) had first action 1.
+    half = scores.shape[0] // 2
+    return 1 if scores[half:].max().item() > scores[:half].max().item() else 0
+
+
 def _expert_action_curve_follow(state, max_plan_horizon_s=1.5):
     """Physics-direct expert (no tree search). Walk through upcoming
     obstacles in time order; for each that's within
