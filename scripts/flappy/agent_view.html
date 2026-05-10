@@ -108,11 +108,29 @@ async function tick() {
       document.getElementById('bc_jR').textContent    = s.bc_val_jR!=null?(100*s.bc_val_jR).toFixed(0)+'%':'—';
       document.getElementById('bc_jP').textContent    = s.bc_val_jP!=null?(100*s.bc_val_jP).toFixed(0)+'%':'—';
       document.getElementById('bc_beta').textContent  = s.bc_beta!=null?s.bc_beta.toFixed(2):'—';
+
+      // Client-side EMA smoothing of train_loss to suppress per-batch noise
+      // (single mini-batch loss can swing 0.2 between consecutive grad steps,
+      // which made the server-computed status pill flicker every poll).
+      const tl = s.bc_train_loss;
+      if (tl != null) {
+        if (window._trainEma == null) window._trainEma = tl;
+        else window._trainEma = 0.95 * window._trainEma + 0.05 * tl;
+      }
+      // Recompute status from smoothed train + raw val.
+      const trainSmooth = window._trainEma;
+      const val = s.bc_val_loss;
+      let status = 'warming up';
+      if (trainSmooth != null && val != null) {
+        const gap = val - trainSmooth;
+        if (gap > 0.15)             status = 'overfit';
+        else if (trainSmooth > 0.55 && val > 0.55) status = 'underfit';
+        else if (val < 0.4 && Math.abs(gap) < 0.10) status = 'healthy';
+        else                        status = 'converging';
+      }
       const pill = document.getElementById('bc_status_pill');
-      const status = s.bc_status || 'warming up';
       pill.textContent = status;
-      const cls = status.replace(/\s+/g, '');   // 'warming up' → 'warmingup'
-      pill.className = 'bc-status ' + cls;
+      pill.className = 'bc-status ' + status.replace(/\s+/g, '');
     } else {
       bcPanel.style.display = 'none';
     }

@@ -1,6 +1,7 @@
 """Flappy Anna 3D DQN agent — single-file implementation."""
 import csv
 import json
+import math
 import os
 import pathlib
 import random
@@ -1010,7 +1011,6 @@ def _bc_health_status(train_loss, val_loss, val_acc):
     - 'healthy'     — both losses low and close (val < 0.4, gap < 0.10)
     - 'converging'  — making progress but not yet at 'healthy' thresholds
     """
-    import math
     if math.isnan(train_loss) or math.isnan(val_loss):
         return "warming up"
     gap = val_loss - train_loss
@@ -1679,6 +1679,11 @@ def record_demos_synth(target_transitions=50_000,
         bc_step_count = 0
         sample_count = 0       # counts EVERY incoming (s, a), train+val
         last_loss = float("nan")
+        # EMA-smoothed train loss for the health-status check; the raw
+        # single-mini-batch loss bounces 0.2 step-to-step from sample
+        # variance and would flicker the status pill on every poll.
+        train_loss_ema = float("nan")
+        TRAIN_EMA_ALPHA = 0.05
         last_val_loss = float("nan")
         last_val_acc = float("nan")
         last_val_jR = float("nan")
@@ -1730,7 +1735,11 @@ def record_demos_synth(target_transitions=50_000,
             cur_run += 1
 
             if viz is not None:
-                bc_status = (_bc_health_status(last_loss, last_val_loss, last_val_acc)
+                # Use the EMA-smoothed train loss for status (raw last_loss
+                # is per-batch noise) while still surfacing last_loss to the
+                # display so the user can see the actual recent gradient.
+                bc_status = (_bc_health_status(train_loss_ema, last_val_loss,
+                                               last_val_acc)
                              if online_bc else None)
                 bc_beta = None
                 if online_bc and online_bc_dagger:
@@ -1796,6 +1805,11 @@ def record_demos_synth(target_transitions=50_000,
                     torch.nn.utils.clip_grad_norm_(bc_net.parameters(), 10.0)
                     bc_opt.step()
                     last_loss = loss.item()
+                    if math.isnan(train_loss_ema):
+                        train_loss_ema = last_loss
+                    else:
+                        train_loss_ema = (1.0 - TRAIN_EMA_ALPHA) * train_loss_ema \
+                                         + TRAIN_EMA_ALPHA * last_loss
                     bc_step_count += 1
 
                     # Periodic val-set forward pass for overfit detection.
