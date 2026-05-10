@@ -1,6 +1,7 @@
 """Flappy Anna 3D DQN agent — single-file implementation."""
 import csv
 import json
+import os
 import pathlib
 import random
 import threading
@@ -385,17 +386,21 @@ class FlappyEnv:
 
 
 def _pick_device():
-    """Best torch device available: cuda > mps > cpu. Apple Silicon's MPS
-    backend is ~2-8x faster than CPU on QNet-scale work, especially for
-    full-dataset eval passes at the end of each epoch. We keep the
-    underlying numpy buffers on CPU and move only the per-batch tensors
-    to the device — the full BC dataset (~5 GB float32 for 50k frames)
-    would otherwise OOM most consumer GPUs."""
+    """Pick the torch device. CUDA > CPU; MPS is opt-in only via the
+    BU_DEVICE=mps env var because empirically class-weighted
+    cross-entropy on MPS produces 0-loss / no-update behaviour from
+    epoch 2 onward (PyTorch 2.11; QNet at 222k params, batch 64). CPU
+    runs the full BC pipeline in ~10 minutes which is fine for our
+    scale, and inference per agent step is well under the screencast
+    frame interval — neither path is a real bottleneck."""
     if torch.cuda.is_available():
         return torch.device("cuda")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+    forced = os.environ.get("BU_DEVICE", "").lower()
+    if forced == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return torch.device("mps")
-    return torch.device("cpu")
+    if forced in ("cpu", ""):
+        return torch.device("cpu")
+    return torch.device(forced)
 
 
 class QNet(nn.Module):
