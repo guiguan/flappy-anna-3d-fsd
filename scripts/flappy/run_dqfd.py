@@ -59,8 +59,7 @@ for p in _MODEL_DIR.glob("flappy_qnet_dqfd_round*.pt"):
 assert os.path.exists(WEIGHTS_INIT), \
     f"BC init weights not found at {WEIGHTS_INIT} — run run_bc_synth.py first"
 assert DEMOS is not None and os.path.exists(DEMOS), \
-    f"synth corpus not found in {_DEMO_DIR} — run "
-    "run_record_demos_synth_parallel.py first"
+    f"synth corpus not found in {_DEMO_DIR} — run run_record_demos_synth_parallel.py first"
 
 best_avg_s = 0.0
 best_round = -1
