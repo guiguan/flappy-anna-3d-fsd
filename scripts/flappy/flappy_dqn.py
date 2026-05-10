@@ -1069,6 +1069,7 @@ _AUG_STRONG_KWARGS = {
 
 def behavior_clone(demos_path=None,
                    weights_path=None,
+                   init_weights_path=None,
                    epochs=30, batch_size=64, lr=1e-3, val_frac=0.1,
                    patience=0,
                    max_per_run=500, augment=True,
@@ -1159,6 +1160,9 @@ def behavior_clone(demos_path=None,
     print(f"  class weight for 'jump': {pos_weight:.2f}")
 
     net = QNet().to(device)
+    if init_weights_path is not None:
+        net.load_state_dict(torch.load(init_weights_path, map_location=device))
+        print(f"  warm-started from {init_weights_path}")
     opt = optim.Adam(net.parameters(), lr=lr, weight_decay=weight_decay)
     aug_kwargs = _AUG_STRONG_KWARGS if augment_strong else {}
     print(f"  weight_decay={weight_decay}  augment_strong={augment_strong}")
