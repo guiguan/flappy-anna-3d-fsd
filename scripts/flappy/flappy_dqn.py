@@ -204,6 +204,43 @@ def _agent_state():
     return js("return window.__agentState ? window.__agentState : null;")
 
 
+# Auxiliary regression targets: physical quantities the convnet should
+# learn to predict from pixels. Supervised at TRAIN time only (loss adds
+# MSE on these heads); at deploy the aux heads are unused. Forces the
+# convnet to extract velocity / altitude / gap-position features instead
+# of relying purely on the action gradient. All targets normalised to
+# roughly [-1, 1] so plain MSE balances cleanly with cross-entropy.
+_AUX_DIM = 4
+_AUX_NAMES = ("pY_norm", "vY_norm", "gap_dx_norm", "gap_y_norm")
+
+
+def _aux_target_from_state(state):
+    """4-dim aux target derived from window.__agentState. Returns
+    np.zeros(_AUX_DIM) if state is None or not in GAME mode (TITLE / GAMEOVER
+    frames don't carry meaningful values).
+    Components: (pY-7.5)/7.5, vY/5, min(gap_dx,16)/16, (gap_y-7.5)/7.5."""
+    if state is None or state.get("mode") != 1:
+        return np.zeros(_AUX_DIM, dtype=np.float32)
+    pY = float(state.get("playerY") or 0.0)
+    vY = float(state.get("playerVelocityY") or 0.0)
+    pX = float(state.get("worldOffset") or 0.0)
+    obstacles = state.get("obstacles") or []
+    ahead = [o for o in obstacles if o["x"] >= pX - 0.1]
+    if ahead:
+        nxt = min(ahead, key=lambda o: o["x"])
+        gap_dx = float(nxt["x"]) - pX
+        gap_y  = float(nxt["gapCenterY"])
+    else:
+        gap_dx = 16.0
+        gap_y  = 7.5
+    return np.array([
+        (pY - 7.5) / 7.5,
+        vY / 5.0,
+        min(gap_dx, 16.0) / 16.0,
+        (gap_y - 7.5) / 7.5,
+    ], dtype=np.float32)
+
+
 # --- Reward shaping: gap-alignment bonus -----------------------------------
 # The pillars in Flappy Anna come in pairs (top + bottom) with a 5-world-unit
 # gap centered at a randomized `gapCenterY`. The camera follows Anna, so when
@@ -264,6 +301,13 @@ def _gap_alignment_bonus(arr):
 GAP_HALF_WORLD       = 2.5    # half of GAP=5; pillar is "safe" within ±2.5
 WORLD_GROUND_Y       = 0.5
 WORLD_CEILING_Y      = 15.0
+
+# Per-pillar reward when the game's `score` field advances. Big enough
+# to dominate the +0.1/step alive bonus so the agent is pulled toward
+# pillar-passage rather than getting stuck in a "fly away from obstacles
+# and hover" local optimum. Activates only when shaping=True AND
+# use_state_wedge=True (score is read from window.__agentState).
+SCORE_REWARD         = 5.0
 
 
 def _gap_alignment_bonus_from_state(state):
@@ -359,6 +403,14 @@ class FlappyEnv:
             raise RuntimeError("FlappyEnv.reset(): could not reach GAME state within deadline")
         # Drain any death warns from the start-up jitter
         _latest_new_death()
+        # Reset the per-pillar score tracker. Read the game's score now so
+        # any pre-existing pillar credit (e.g. continuing from a paused state)
+        # is treated as the baseline rather than triggering a phantom +5.
+        if self._use_state_wedge:
+            s = _agent_state()
+            self._prev_score = int((s or {}).get("score") or 0)
+        else:
+            self._prev_score = 0
         f = _to_84(arr)
         self._frames.clear()
         for _ in range(FRAME_STACK):
@@ -378,7 +430,18 @@ class FlappyEnv:
             if self._use_state_wedge:
                 # Source-truth: read playerY + active obstacles from the
                 # game's own state. Cleaner than pixel detection.
-                reward += _gap_alignment_bonus_from_state(_agent_state())
+                ag_state = _agent_state()
+                reward += _gap_alignment_bonus_from_state(ag_state)
+                # Per-pillar bonus: each time the game's score increments,
+                # award SCORE_REWARD. This is the milestone signal that
+                # distinguishes "thread the gap" from "hover safely" — the
+                # +0.1/step alive bonus alone gives identical reward to
+                # both strategies and traps the agent in local optima.
+                if ag_state is not None:
+                    cur_score = int(ag_state.get("score") or 0)
+                    if cur_score > self._prev_score:
+                        reward += SCORE_REWARD * (cur_score - self._prev_score)
+                        self._prev_score = cur_score
             else:
                 reward += _gap_alignment_bonus(arr)
         f = _to_84(arr)
@@ -414,21 +477,95 @@ class QNet(nn.Module):
     capacity to disambiguate jump-needed from no-jump-needed pixel
     states, which is the failure mode that capped BC at ~10 s avg life."""
 
+    HIDDEN_DIM = 512
+
     def __init__(self, n_actions=2, in_channels=FRAME_STACK):
         super().__init__()
         self.conv1 = nn.Conv2d(in_channels, 32, kernel_size=8, stride=4)
         self.conv2 = nn.Conv2d(32, 64, kernel_size=4, stride=2)
         self.conv3 = nn.Conv2d(64, 64, kernel_size=3, stride=1)
-        self.fc1   = nn.Linear(64 * 7 * 7, 512)
-        self.fc2   = nn.Linear(512, n_actions)
+        self.fc1   = nn.Linear(64 * 7 * 7, self.HIDDEN_DIM)
+        self.fc2   = nn.Linear(self.HIDDEN_DIM, n_actions)
 
-    def forward(self, x):
+    def features(self, x):
+        """Conv→fc1 stack producing the HIDDEN_DIM hidden vector. Used by
+        QNetAux and ResidualQNet to avoid re-implementing the backbone."""
         x = F.relu(self.conv1(x))
         x = F.relu(self.conv2(x))
         x = F.relu(self.conv3(x))
         x = x.flatten(1)
-        x = F.relu(self.fc1(x))
-        return self.fc2(x)
+        return F.relu(self.fc1(x))
+
+    def forward(self, x):
+        return self.fc2(self.features(x))
+
+
+class QNetAux(QNet):
+    """QNet plus an auxiliary regression head, used for representation
+    learning during BC. The aux head sits on the 512-dim fc1 representation
+    and predicts physical state targets (see `_aux_target_from_state`):
+    playerY, playerVelocityY, gap_dx, gap_y — all normalised to roughly
+    [-1, 1].
+
+    At train time `forward_aux(x)` returns BOTH the action logits (used for
+    cross-entropy supervision) and the aux predictions (used for MSE
+    supervision). The combined loss forces the convnet to learn features
+    that linearly predict velocity / altitude / gap position, even though
+    only action is needed at deploy.
+
+    At deploy time, callers use plain `forward(x)` (inherited from QNet)
+    and the aux head is dead weight — never executed. A `QNetAux`
+    state_dict can be loaded into a regular `QNet` via strict=False; the
+    `aux_*` keys are ignored. Conversely, a `QNet` checkpoint loads into
+    `QNetAux` cleanly because the inherited param names match exactly,
+    and the new `aux_*` params init randomly."""
+
+    def __init__(self, n_actions=2, in_channels=FRAME_STACK,
+                 n_aux=_AUX_DIM, aux_hidden=64):
+        super().__init__(n_actions=n_actions, in_channels=in_channels)
+        self.n_aux = n_aux
+        self.aux_fc1 = nn.Linear(self.HIDDEN_DIM, aux_hidden)
+        self.aux_fc2 = nn.Linear(aux_hidden, n_aux)
+
+    def forward_aux(self, x):
+        """Return (action_logits, aux_pred). Use during training only —
+        deployment should call forward() (inherited) which skips the aux
+        path entirely."""
+        h = self.features(x)
+        action = self.fc2(h)
+        aux = self.aux_fc2(F.relu(self.aux_fc1(h)))
+        return action, aux
+
+
+class ResidualQNet(nn.Module):
+    """Residual Policy Learning (Silver et al. 2018, Johannink et al. 2019).
+    BC base is FROZEN; a tiny residual head learns Q-corrections via RL.
+    Final Q = base_Q + residual_Q. The residual head's last layer is zero-
+    initialised so the policy starts EXACTLY at BC and can only diverge
+    as RL finds genuine improvements. This is the structural fix for the
+    failure mode we hit with DAgger / DQfD / SQIL — those methods updated
+    the BC weights themselves, so RL-driven Q-restructuring kept overwriting
+    BC's useful priors. Here BC's parameters never move, so the residual
+    can degrade only if its own weights drift, and at worst the policy
+    falls back to the base."""
+
+    def __init__(self, base_qnet, n_actions=2, hidden=64):
+        super().__init__()
+        self.base = base_qnet
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.res_fc1 = nn.Linear(self.base.HIDDEN_DIM, hidden)
+        self.res_fc2 = nn.Linear(hidden, n_actions)
+        # Zero-init the OUTPUT layer so residual=0 at step 0 → Q == base_Q.
+        nn.init.zeros_(self.res_fc2.weight)
+        nn.init.zeros_(self.res_fc2.bias)
+
+    def forward(self, x):
+        with torch.no_grad():
+            h = self.base.features(x)
+            base_q = self.base.fc2(h)
+        res = self.res_fc2(F.relu(self.res_fc1(h)))
+        return base_q + res
 
 
 class ReplayBuffer:
@@ -479,11 +616,15 @@ class ReplayBuffer:
     def n_pinned(self):
         return len(self._pinned)
 
-    def save(self, path):
+    def save(self, path, aux=None):
         """Persist the buffer as a single .npz. Stacks all entries into 5
         contiguous arrays (sb, a, r, s2, d) so loading is one mmap-friendly
         call. Saves uint8-quantized states to keep file size bounded
-        (~50 MB for 5 k entries vs ~1.1 GB raw float32)."""
+        (~50 MB for 5 k entries vs ~1.1 GB raw float32).
+
+        If `aux` is supplied (shape (n, K) or list of K-vectors, one per
+        transition in `self._buf` order), an extra 'aux' key is added to
+        the npz. Old loaders ignore unknown keys — backward compatible."""
         n = len(self._buf)
         if n == 0:
             return
@@ -498,7 +639,13 @@ class ReplayBuffer:
             a_arr[i]  = a
             r_arr[i]  = r
             d_arr[i]  = d
-        np.savez(path, s=s_arr, a=a_arr, r=r_arr, s2=s2_arr, d=d_arr)
+        kwargs = dict(s=s_arr, a=a_arr, r=r_arr, s2=s2_arr, d=d_arr)
+        if aux is not None:
+            aux_arr = np.asarray(aux, dtype=np.float32)
+            if len(aux_arr) != n:
+                raise ValueError(f"aux length {len(aux_arr)} != buffer length {n}")
+            kwargs["aux"] = aux_arr
+        np.savez(path, **kwargs)
 
     def load(self, path):
         """Inverse of save(). Pushes loaded transitions onto the FIFO self-play
@@ -687,7 +834,9 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
           replay_path=None, replay_capacity=10_000,
           use_screencast=False, optimizer_path=None, lr=1e-4,
           demos_path=None, pinned_demos_path=None,
-          use_state_wedge=False, viz_port=None):
+          use_state_wedge=False, viz_port=None,
+          sqil=False, sqil_pinned_frac=0.5,
+          residual=False, residual_hidden=64):
     """Train DQN. If `init_weights_path` is set, warm-start the online net
     (useful for continuation). If `replay_path` is set, load the replay buffer
     from that .npz on entry (if it exists) and save back to it on exit so
@@ -706,12 +855,29 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
     viz       = _AgentVizServer(port=viz_port) if viz_port else None
     device    = _pick_device()
     print(f"train: device={device}")
-    online    = QNet().to(device)
-    target    = QNet().to(device)
-    if init_weights_path is not None:
-        online.load_state_dict(torch.load(init_weights_path, map_location=device))
-        print(f"warm-started online net from {init_weights_path}")
-    target.load_state_dict(online.state_dict())
+    if residual:
+        if init_weights_path is None:
+            raise ValueError("residual=True requires init_weights_path (frozen BC base)")
+        base_state = torch.load(init_weights_path, map_location=device)
+        base_online = QNet().to(device)
+        base_target = QNet().to(device)
+        base_online.load_state_dict(base_state)
+        base_target.load_state_dict(base_state)
+        online = ResidualQNet(base_online, hidden=residual_hidden).to(device)
+        target = ResidualQNet(base_target, hidden=residual_hidden).to(device)
+        # Mirror residual head weights: zero on both at start.
+        target.load_state_dict(online.state_dict())
+        n_res = sum(p.numel() for p in online.parameters() if p.requires_grad)
+        n_base = sum(p.numel() for p in online.base.parameters())
+        print(f"residual mode: BC base FROZEN ({n_base} params), residual head TRAINABLE ({n_res} params)")
+        print(f"  loaded frozen base from {init_weights_path}")
+    else:
+        online = QNet().to(device)
+        target = QNet().to(device)
+        if init_weights_path is not None:
+            online.load_state_dict(torch.load(init_weights_path, map_location=device))
+            print(f"warm-started online net from {init_weights_path}")
+        target.load_state_dict(online.state_dict())
     target.eval()
     rb        = ReplayBuffer(capacity=replay_capacity)
     if replay_path is not None and pathlib.Path(replay_path).exists():
@@ -720,11 +886,22 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
     if demos_path is not None and pathlib.Path(demos_path).exists():
         before = len(rb)
         rb.load(demos_path)
-        print(f"loaded {len(rb) - before} demo transitions from {demos_path}")
+        if sqil:
+            # r=+1 on non-terminals teaches imitation via Q-learning. Drop
+            # terminals — r=+1 at done=True would teach Q(death)=+1.
+            n_dropped = _sqil_relabel_in_place(rb._buf)
+            if n_dropped:
+                print(f"  SQIL: dropped {n_dropped} terminal demo transitions")
+        n_loaded = len(rb) if sqil else len(rb) - before
+        print(f"loaded {n_loaded} demo transitions from {demos_path}")
     if pinned_demos_path is not None and pathlib.Path(pinned_demos_path).exists():
         rb.load_pinned(pinned_demos_path)
+        if sqil:
+            n_dropped = _sqil_relabel_in_place(rb._pinned)
+            if n_dropped:
+                print(f"  SQIL: dropped {n_dropped} terminal pinned-demo transitions")
         print(f"loaded {rb.n_pinned()} PINNED demo transitions from {pinned_demos_path}")
-    opt       = optim.Adam(online.parameters(), lr=lr)
+    opt       = optim.Adam([p for p in online.parameters() if p.requires_grad], lr=lr)
     if optimizer_path is not None and pathlib.Path(optimizer_path).exists():
         opt.load_state_dict(torch.load(optimizer_path, map_location="cpu"))
         print(f"loaded optimizer state from {optimizer_path}")
@@ -759,7 +936,14 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
                     a = int(qv.argmax(dim=1).item())
 
                 s2, r, done = env.step(a)
-                rb.push(s, a, r, s2, done)
+                # SQIL: online experience pushed with reward 0 (vs demos at +1).
+                # Q-learning then favours states from the demo distribution by
+                # construction, no shaping or BC loss needed. Death transitions
+                # keep their original -1 reward so the agent still has a
+                # negative signal to avoid (vanilla SQIL uses 0 here too, but
+                # for Flappy the death penalty is essential).
+                r_buffer = (-1.0 if (sqil and done) else 0.0 if sqil else r)
+                rb.push(s, a, r_buffer, s2, done)
 
                 if viz is not None:
                     # Pull current world state for the viz only — never
@@ -782,7 +966,10 @@ def train(total_episodes=100, log_path="/tmp/flappy_train_log.csv",
                 ep_length += 1
 
                 if len(rb) > warmup and step % LEARN_EVERY == 0:
-                    s_b, a_b, r_b, s2_b, d_b = rb.sample(BATCH)
+                    # SQIL: sample 50/50 (default) from pinned demos vs online
+                    # to balance the +1 demo signal against 0/online learning.
+                    pinned_frac = sqil_pinned_frac if sqil else 0.25
+                    s_b, a_b, r_b, s2_b, d_b = rb.sample(BATCH, pinned_frac=pinned_frac)
                     s_t   = torch.from_numpy(s_b).to(device)
                     s2_t  = torch.from_numpy(s2_b).to(device)
                     a_t   = torch.from_numpy(a_b).to(device)
@@ -890,7 +1077,8 @@ def evaluate(weights_path=None, duration_s=60,
 
 def evaluate_endless(weights_path=None, duration_s=None,
                      report_every_s=20.0, use_screencast=False,
-                     use_state_wedge=False, viz_port=None):
+                     use_state_wedge=False, viz_port=None,
+                     residual=False, residual_hidden=64):
     """Greedy rollout that keeps restarting on death. Runs until `duration_s`
     elapses (or forever if None — Ctrl-C to stop). Prints rolling stats every
     `report_every_s`. Set `use_screencast=True` for flicker-free playback."""
@@ -900,7 +1088,10 @@ def evaluate_endless(weights_path=None, duration_s=None,
                     use_state_wedge=use_state_wedge)
     viz = _AgentVizServer(port=viz_port) if viz_port else None
     device = _pick_device()
-    net = QNet().to(device)
+    if residual:
+        net = ResidualQNet(QNet().to(device), hidden=residual_hidden).to(device)
+    else:
+        net = QNet().to(device)
     net.load_state_dict(torch.load(weights_path, map_location=device))
     net.eval()
 
@@ -1067,13 +1258,40 @@ _AUG_STRONG_KWARGS = {
 }
 
 
+def _sqil_relabel_in_place(transitions):
+    """Drop terminal transitions and rewrite r=+1 on survivors. Mutates the
+    container in place — a deque stays a deque (preserving maxlen), a list
+    stays a list. Avoids the previous "build new + reassign" pattern which
+    held the old + new buffers simultaneously and peaked ~33 GB on a 50 K
+    corpus. Returns the count of terminals dropped."""
+    survivors = [(s_, a_, 1.0, s2_, d_)
+                 for (s_, a_, _r, s2_, d_) in transitions if not d_]
+    n_dropped = len(transitions) - len(survivors)
+    transitions.clear()
+    transitions.extend(survivors)
+    return n_dropped
+
+
+def _weighted_ce_loss(logits, targets, class_weights):
+    """Class-weighted cross-entropy, MPS-safe. PyTorch's
+    F.cross_entropy(weight=...) hit a NaN-on-MPS bug with our setup
+    (1.7M-param network, weights=[1.0, 8.09]); this manual form sidesteps
+    it by computing log_softmax + per-sample weighting directly. Result
+    matches F.cross_entropy(weight=, reduction='mean') exactly on CPU."""
+    log_probs = F.log_softmax(logits, dim=1)
+    nll = F.nll_loss(log_probs, targets, reduction="none")
+    sample_w = class_weights[targets]
+    return (nll * sample_w).sum() / sample_w.sum().clamp_min(1e-12)
+
+
 def behavior_clone(demos_path=None,
                    weights_path=None,
                    init_weights_path=None,
                    epochs=30, batch_size=64, lr=1e-3, val_frac=0.1,
                    patience=0,
                    max_per_run=500, augment=True,
-                   augment_strong=False, weight_decay=0.0):
+                   augment_strong=False, weight_decay=0.0,
+                   aux_weight=0.0, aux_hidden=64):
     """Supervised cross-entropy training of QNet on (state, action) pairs from
     human demos. The QNet's two output logits are interpreted as
     P(no_jump) / P(jump). Class weighting handles the strong jump-imbalance
@@ -1112,13 +1330,41 @@ def behavior_clone(demos_path=None,
         weights_path = str(_ensure_dir(_MODEL_DIR) / "flappy_qnet_bc.pt")
 
     rb = ReplayBuffer(capacity=1_000_000)
+    aux_chunks = []           # parallel to rb._buf — None entries if any file has no aux
+    aux_present_count = 0     # how many files actually carried aux targets
     for p in demos_paths:
         before = len(rb)
         rb.load(p)
-        print(f"  loaded {len(rb) - before} transitions from {p}")
+        n_loaded = len(rb) - before
+        print(f"  loaded {n_loaded} transitions from {p}")
+        # Sniff for an 'aux' key in this file. If aux_weight==0 we still
+        # collect it (so loaders can switch on later), but if any file is
+        # missing it and aux_weight>0 we'll error later.
+        with np.load(p) as data:
+            if "aux" in data.files:
+                aux_chunks.append(np.asarray(data["aux"], dtype=np.float32))
+                aux_present_count += 1
+            else:
+                aux_chunks.append(None)
     n_total_raw = len(rb)
     if n_total_raw == 0:
         raise RuntimeError(f"no demos found in any of {demos_paths}")
+
+    aux_full = None
+    if aux_weight > 0:
+        if aux_present_count != len(demos_paths):
+            raise RuntimeError(
+                f"aux_weight={aux_weight} but {len(demos_paths) - aux_present_count}/"
+                f"{len(demos_paths)} demo files have no 'aux' key. Re-record with "
+                f"the updated record_demos_synth (saves aux targets) or set "
+                f"aux_weight=0 to disable aux supervision."
+            )
+        aux_full = np.concatenate(aux_chunks, axis=0)
+        if len(aux_full) != n_total_raw:
+            raise RuntimeError(
+                f"aux/transitions length mismatch: aux={len(aux_full)} vs "
+                f"transitions={n_total_raw}"
+            )
 
     s_all = np.stack([t[0] for t in rb._buf]).astype(np.float32)
     a_all = np.array([t[1] for t in rb._buf], dtype=np.int64)
@@ -1130,6 +1376,8 @@ def behavior_clone(demos_path=None,
         keep = _subsample_long_runs(d_all, max_per_run)
         s_all = s_all[keep]
         a_all = a_all[keep]
+        if aux_full is not None:
+            aux_full = aux_full[keep]
         runs  = _runs_from_dones(d_all)
         long_runs = sum(1 for s, e in runs if (e - s) > max_per_run)
         print(f"  subsampled long runs (cap {max_per_run}/run, "
@@ -1145,6 +1393,11 @@ def behavior_clone(demos_path=None,
     a_train = torch.from_numpy(a_all[train_idx])
     s_val   = torch.from_numpy(s_all[val_idx])
     a_val   = torch.from_numpy(a_all[val_idx])
+    if aux_full is not None:
+        aux_train = torch.from_numpy(aux_full[train_idx])
+        aux_val   = torch.from_numpy(aux_full[val_idx])
+    else:
+        aux_train = aux_val = None
 
     n_jumps_train = int(a_train.sum().item())
     n_train = len(a_train)
@@ -1159,21 +1412,47 @@ def behavior_clone(demos_path=None,
     weights = torch.tensor([1.0, float(pos_weight)], dtype=torch.float32, device=device)
     print(f"  class weight for 'jump': {pos_weight:.2f}")
 
-    net = QNet().to(device)
+    use_aux = aux_weight > 0 and aux_train is not None
+    if use_aux:
+        net = QNetAux(aux_hidden=aux_hidden).to(device)
+        n_aux_params = sum(p.numel() for p in [
+            net.aux_fc1.weight, net.aux_fc1.bias,
+            net.aux_fc2.weight, net.aux_fc2.bias,
+        ])
+        print(f"  aux head ON: dim={_AUX_DIM} ({_AUX_NAMES}) "
+              f"weight={aux_weight} hidden={aux_hidden} extra_params={n_aux_params}")
+    else:
+        net = QNet().to(device)
     if init_weights_path is not None:
-        net.load_state_dict(torch.load(init_weights_path, map_location=device))
+        # strict=False so a QNet checkpoint loads cleanly into QNetAux
+        # (aux_* keys init random) and vice-versa.
+        net.load_state_dict(
+            torch.load(init_weights_path, map_location=device),
+            strict=not use_aux,
+        )
         print(f"  warm-started from {init_weights_path}")
     opt = optim.Adam(net.parameters(), lr=lr, weight_decay=weight_decay)
     aug_kwargs = _AUG_STRONG_KWARGS if augment_strong else {}
     print(f"  weight_decay={weight_decay}  augment_strong={augment_strong}")
 
-    def _full_pred(s_cpu, chunk=1024):
-        """Forward `s_cpu` through the net in chunks, return predictions on CPU.
-        Avoids materializing the full ~5 GB activation set on the device."""
+    def _full_pred(s_cpu, chunk=1024, with_aux=False):
+        """Forward `s_cpu` through the net in chunks. Returns argmax(action)
+        on CPU; if `with_aux=True`, also returns concatenated aux predictions
+        from the same forward pass — folds the aux-MSE val pass into the
+        existing inference loop so we only sweep val data once. Avoids
+        materializing the full ~5 GB activation set on the device."""
         out_chunks = []
+        aux_chunks = []
         for s_idx in range(0, len(s_cpu), chunk):
-            batch = s_cpu[s_idx:s_idx + chunk].to(device, non_blocking=True)
-            out_chunks.append(net(batch).argmax(1).cpu())
+            batch = s_cpu[s_idx:s_idx + chunk].to(device)
+            if with_aux:
+                logits, aux_pred = net.forward_aux(batch)
+                aux_chunks.append(aux_pred.cpu())
+            else:
+                logits = net(batch)
+            out_chunks.append(logits.argmax(1).cpu())
+        if with_aux:
+            return torch.cat(out_chunks), torch.cat(aux_chunks)
         return torch.cat(out_chunks)
 
     best_val_score = -1.0
@@ -1184,14 +1463,23 @@ def behavior_clone(demos_path=None,
         net.train()
         perm = torch.randperm(n_train)
         running_loss, n_batches = 0.0, 0
+        running_aux_loss = 0.0
         for start in range(0, n_train, batch_size):
             idx = perm[start:start + batch_size]
-            batch = s_train[idx].to(device, non_blocking=True)
-            a_b = a_train[idx].to(device, non_blocking=True)
+            batch = s_train[idx].to(device)
+            a_b = a_train[idx].to(device)
             if augment:
                 batch = _augment_batch(batch, **aug_kwargs)
-            logits = net(batch)
-            loss = F.cross_entropy(logits, a_b, weight=weights)
+            if use_aux:
+                logits, aux_pred = net.forward_aux(batch)
+                aux_b = aux_train[idx].to(device)
+                ce_loss  = _weighted_ce_loss(logits, a_b, weights)
+                aux_loss = F.mse_loss(aux_pred, aux_b)
+                loss = ce_loss + aux_weight * aux_loss
+                running_aux_loss += aux_loss.item()
+            else:
+                logits = net(batch)
+                loss = _weighted_ce_loss(logits, a_b, weights)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
@@ -1199,29 +1487,47 @@ def behavior_clone(demos_path=None,
             running_loss += loss.item()
             n_batches += 1
         train_loss = running_loss / max(n_batches, 1)
+        train_aux_loss = running_aux_loss / max(n_batches, 1) if use_aux else float("nan")
 
         net.eval()
         with torch.no_grad():
-            t_pred = _full_pred(s_train)
-            t_acc = (t_pred == a_train).float().mean().item()
-            t_jump_R = float(((t_pred == 1) & (a_train == 1)).sum()) / max(int(a_train.sum().item()), 1)
-            t_jump_P = float(((t_pred == 1) & (a_train == 1)).sum()) / max(int((t_pred == 1).sum().item()), 1)
+            # Train-set accuracy/recall/precision: subsample to 8K for speed.
+            # The full 44K pass added ~3 min/epoch on CPU and we only need a
+            # rough train-side metric for the train-vs-val gap diagnostic;
+            # early stopping uses val_score, which is computed on the FULL
+            # val set unchanged.
+            if n_train > 8192:
+                t_sub_idx = torch.randperm(n_train)[:8192]
+                s_train_sub = s_train[t_sub_idx]
+                a_train_sub = a_train[t_sub_idx]
+            else:
+                s_train_sub, a_train_sub = s_train, a_train
+            t_pred = _full_pred(s_train_sub)
+            t_acc = (t_pred == a_train_sub).float().mean().item()
+            t_jump_R = float(((t_pred == 1) & (a_train_sub == 1)).sum()) / max(int(a_train_sub.sum().item()), 1)
+            t_jump_P = float(((t_pred == 1) & (a_train_sub == 1)).sum()) / max(int((t_pred == 1).sum().item()), 1)
             if n_val > 0:
-                v_pred = _full_pred(s_val)
+                if use_aux:
+                    v_pred, v_aux_pred = _full_pred(s_val, with_aux=True)
+                    val_aux_loss = F.mse_loss(v_aux_pred, aux_val).item()
+                else:
+                    v_pred = _full_pred(s_val)
+                    val_aux_loss = float("nan")
                 v_acc  = (v_pred == a_val).float().mean().item()
                 v_jump_R = float(((v_pred == 1) & (a_val == 1)).sum()) / max(int(a_val.sum().item()), 1)
                 v_jump_P = float(((v_pred == 1) & (a_val == 1)).sum()) / max(int((v_pred == 1).sum().item()), 1)
                 v_no_jump_R = float(((v_pred == 0) & (a_val == 0)).sum()) / max(int((a_val == 0).sum().item()), 1)
-                # Selection metric: balanced accuracy across jump / no-jump.
-                # Plain val_acc rewards "always no-jump" collapse (~93% acc).
+                # val_acc rewards "always no-jump" collapse (~93% acc); use
+                # balanced accuracy across jump / no-jump, with F1 tie-break.
                 v_balanced = 0.5 * (v_jump_R + v_no_jump_R)
-                # Tie-break: F1 on jumps.
                 v_f1 = (2 * v_jump_P * v_jump_R / max(v_jump_P + v_jump_R, 1e-9))
-                v_score = v_balanced + 0.01 * v_f1   # nudge toward higher F1 on ties
+                v_score = v_balanced + 0.01 * v_f1
             else:
                 v_acc = v_jump_R = v_jump_P = v_no_jump_R = v_balanced = v_score = float("nan")
+                val_aux_loss = float("nan")
 
-        print(f"epoch {epoch:3d}/{epochs}  loss={train_loss:.4f}  "
+        aux_str = f"  aux_t={train_aux_loss:.3f} aux_v={val_aux_loss:.3f}" if use_aux else ""
+        print(f"epoch {epoch:3d}/{epochs}  loss={train_loss:.4f}{aux_str}  "
               f"train_acc={100*t_acc:.1f}% jR={100*t_jump_R:.0f}% jP={100*t_jump_P:.0f}%  "
               f"val_bal={100*v_balanced:.1f}% (acc={100*v_acc:.1f}% jR={100*v_jump_R:.0f}% jP={100*v_jump_P:.0f}%)")
 
@@ -1241,9 +1547,13 @@ def behavior_clone(demos_path=None,
         net.load_state_dict(best_state)
         print(f"\nrestored best-val weights from epoch {best_epoch} "
               f"(val_balanced={100*best_val_score:.1f}%)")
-    # Save weights as CPU tensors so loading later is portable across
-    # devices without needing map_location magic.
-    torch.save({k: v.cpu() for k, v in net.state_dict().items()}, weights_path)
+    # Strip aux head before saving: the deployed policy uses only the
+    # action head, and keeping the aux keys forces every eval / fine-tune
+    # caller to know they need QNetAux (or strict=False). Aux-supervised
+    # training already happened; the deploy file becomes a plain QNet.
+    state = {k: v.cpu() for k, v in net.state_dict().items()
+             if not k.startswith("aux_")}
+    torch.save(state, weights_path)
     print(f"saved BC weights to {weights_path}")
     return net
 
@@ -1933,7 +2243,10 @@ def record_demos_synth(target_transitions=50_000,
         _ensure_dir(_DEMO_DIR)
         output = str(_DEMO_DIR / f"flappy_demos_synth_{time.strftime('%Y%m%d_%H%M%S')}.npz")
 
-    env = FlappyEnv(shaping=False,
+    # shaping=True so the recorded `r` carries gap_alignment + per-pillar
+    # SCORE_REWARD. BC ignores reward, but DQfD / SQIL / etc. read these
+    # values from the replay buffer when they treat the corpus as RL demos.
+    env = FlappyEnv(shaping=True,
                     use_screencast=use_screencast,
                     use_state_wedge=True)
     rb  = ReplayBuffer(capacity=max(target_transitions, 100_000))
@@ -1993,14 +2306,18 @@ def record_demos_synth(target_transitions=50_000,
     n_episodes = 0
     last_report = time.time()
     t_start = time.time()
+    aux_targets = []   # parallel list to rb._buf — saved as 'aux' npz key
     try:
         while len(rb) < target_transitions:
             if max_duration_s is not None and time.time() - t_start >= max_duration_s:
                 print(f"  hit max_duration_s={max_duration_s}, stopping early")
                 break
+            # Read wedge once: used for both expert action AND aux target.
+            ag_state = _agent_state()
+            aux = _aux_target_from_state(ag_state)
             # Always compute the expert action — it's the LABEL in DAgger
             # (and the action when not in DAgger mode).
-            a_expert = _synthetic_expert_action(_agent_state(), depth=expert_depth)
+            a_expert = _synthetic_expert_action(ag_state, depth=expert_depth)
 
             # Decide which action to APPLY to the game.
             a_apply = a_expert
@@ -2016,6 +2333,7 @@ def record_demos_synth(target_transitions=50_000,
 
             s2, r, done = env.step(a_apply)
             rb.push(s, a_apply, r, s2, done)   # replay reflects what was DONE
+            aux_targets.append(aux)            # parallel — same index as rb._buf entry
             cur_run += 1
 
             if viz is not None:
@@ -2164,9 +2482,11 @@ def record_demos_synth(target_transitions=50_000,
     except KeyboardInterrupt:
         print("\n  interrupted")
 
-    rb.save(output)
+    # rb may have evicted older entries via deque; trim aux to match.
+    aux_arr = np.asarray(aux_targets[-len(rb._buf):], dtype=np.float32)
+    rb.save(output, aux=aux_arr)
     print(f"\n=== RECORDING DONE ===")
-    print(f"  saved {len(rb)} transitions to {output}")
+    print(f"  saved {len(rb)} transitions to {output}  (with aux targets)")
     print(f"  episodes:  {n_episodes}")
     print(f"  elapsed:   {time.time()-t_start:.1f}s")
     if online_bc:

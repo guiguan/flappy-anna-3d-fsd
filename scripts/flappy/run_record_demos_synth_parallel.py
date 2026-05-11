@@ -197,23 +197,40 @@ _stop_chromes()
 import numpy as np
 combined_arrays = {}
 total = 0
-keys = ["s", "a", "r", "s2", "d"]
+core_keys = ["s", "a", "r", "s2", "d"]
+optional_keys = ["aux"]   # carried through if every worker produced it
+opt_present = {k: 0 for k in optional_keys}
 for path in worker_outputs:
     if not pathlib.Path(path).exists():
         print(f"  skipping missing output: {path}")
         continue
     d = np.load(path)
     n = len(d["a"])
-    print(f"  {path}: {n} transitions")
+    print(f"  {path}: {n} transitions  (keys: {sorted(d.files)})")
     total += n
-    for k in keys:
+    for k in core_keys:
         combined_arrays.setdefault(k, []).append(d[k])
+    for k in optional_keys:
+        if k in d.files:
+            combined_arrays.setdefault(k, []).append(d[k])
+            opt_present[k] += 1
 
 if not combined_arrays:
     print("no worker produced output; nothing to merge")
     sys.exit(1)
 
-merged = {k: np.concatenate(combined_arrays[k]) for k in keys}
+# An optional key only survives the merge if EVERY worker produced it;
+# partial coverage would corrupt index alignment.
+n_workers_with_output = sum(1 for p in worker_outputs if pathlib.Path(p).exists())
+keys_to_merge = list(core_keys)
+for k in optional_keys:
+    if opt_present[k] == n_workers_with_output:
+        keys_to_merge.append(k)
+    elif k in combined_arrays:
+        print(f"  WARNING: '{k}' present in only {opt_present[k]}/"
+              f"{n_workers_with_output} workers — dropping from merged corpus")
+        del combined_arrays[k]
+merged = {k: np.concatenate(combined_arrays[k]) for k in keys_to_merge}
 out_combined = str(DATA_DIR / f"flappy_demos_synth_{ts}_parallel.npz")
 np.savez(out_combined, **merged)
 print(f"\n=== DONE ===")
