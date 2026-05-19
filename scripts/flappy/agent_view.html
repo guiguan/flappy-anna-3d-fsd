@@ -6,7 +6,8 @@ h1{margin:0 0 12px;font-size:16px;color:#aaa;font-weight:500}
 .col{display:flex;flex-direction:column;gap:12px;align-items:stretch;margin-bottom:16px}
 .frames-row{display:flex;flex-direction:row;gap:8px;flex-wrap:wrap}
 .frame{display:flex;flex-direction:column;align-items:center;gap:4px}
-.frame canvas{image-rendering:pixelated;border:1px solid #333;background:#000;width:84px;height:84px}
+.frame canvas{image-rendering:pixelated;border:1px solid #333;background:#000;width:208px;height:128px}
+.frame.large canvas{width:416px;height:256px}
 .frame .lbl{font-size:11px;color:#888}
 .panel{background:#1a1a1a;border:1px solid #333;border-radius:6px;padding:12px;box-sizing:border-box}
 .panel h2{margin:0 0 6px;font-size:11px;color:#888;font-weight:500;text-transform:uppercase}
@@ -34,10 +35,10 @@ h1{margin:0 0 12px;font-size:16px;color:#aaa;font-weight:500}
 </h1>
 <div class="col">
   <div class="frames-row">
-    <div class="frame"><canvas id="f0" width="84" height="84"></canvas><div class="lbl">t-3</div></div>
-    <div class="frame"><canvas id="f1" width="84" height="84"></canvas><div class="lbl">t-2</div></div>
-    <div class="frame"><canvas id="f2" width="84" height="84"></canvas><div class="lbl">t-1</div></div>
-    <div class="frame"><canvas id="f3" width="84" height="84"></canvas><div class="lbl">t (now)</div></div>
+    <div class="frame"><canvas id="f0" width="208" height="128"></canvas><div class="lbl">t-3</div></div>
+    <div class="frame"><canvas id="f1" width="208" height="128"></canvas><div class="lbl">t-2</div></div>
+    <div class="frame"><canvas id="f2" width="208" height="128"></canvas><div class="lbl">t-1</div></div>
+    <div class="frame"><canvas id="f3" width="208" height="128"></canvas><div class="lbl">t (now)</div></div>
   </div>
   <div class="panel">
     <h2>action</h2>
@@ -55,6 +56,7 @@ h1{margin:0 0 12px;font-size:16px;color:#aaa;font-weight:500}
       <span class="k">return</span><span class="v" id="ret">—</span>
       <span class="k">player_y</span><span class="v" id="pY">—</span>
       <span class="k">gap_y</span><span class="v" id="gapY">—</span>
+      <span class="k">DAgger β</span><span class="v" id="state_beta">—</span>
     </div>
   </div>
   <div class="panel" id="bc_panel" style="display:none">
@@ -74,7 +76,13 @@ h1{margin:0 0 12px;font-size:16px;color:#aaa;font-weight:500}
 const canvases = [0,1,2,3].map(i => document.getElementById('f'+i));
 const ctxs = canvases.map(c => c.getContext('2d', {willReadFrequently:false}));
 function drawFrame(ctx, b64) {
-  const img = new Image(); img.onload = () => ctx.drawImage(img, 0, 0); img.src = b64;
+  // Scales any source resolution to the canvas — works for 84×84 gray,
+  // 128×208 RGB, or 64×104 salient. image-rendering:pixelated CSS keeps
+  // the upscale crisp. Salient frames use class-encoded intensities:
+  // black=bg(sky/water), dark gray=ground, light gray=pillar, white=Anna.
+  const img = new Image();
+  img.onload = () => ctx.drawImage(img, 0, 0, ctx.canvas.width, ctx.canvas.height);
+  img.src = b64;
 }
 async function tick() {
   try {
@@ -96,6 +104,7 @@ async function tick() {
     document.getElementById('ret').textContent = s.ret!=null?s.ret.toFixed(2):'—';
     document.getElementById('pY').textContent  = s.playerY!=null?s.playerY.toFixed(2):'—';
     document.getElementById('gapY').textContent = s.gapY!=null?s.gapY.toFixed(2):'—';
+    document.getElementById('state_beta').textContent = s.bc_beta!=null?s.bc_beta.toFixed(3):'—';
 
     // Online BC / DAgger training panel — hidden if no training is happening.
     const bcPanel = document.getElementById('bc_panel');
@@ -156,5 +165,10 @@ function popout() {
 }
 // Hide the pop-out button when we're already in a popup window.
 if (window.opener) document.getElementById('popout').style.display = 'none';
-setInterval(tick, 100); tick();
+// 16 ms ≈ 60 Hz polling. Env steps are ~50 ms (20 Hz), so a 30 Hz poll
+// (~33 ms) can show a stale action label for up to a full env step
+// during transitions — visible as "expert jumped but viz still shows
+// no-op" when watching live. 60 Hz keeps visual lag under ~17 ms.
+// Salient PNGs are ~1-2 KB each so localhost bandwidth isn't a concern.
+setInterval(tick, 16); tick();
 </script></body></html>
