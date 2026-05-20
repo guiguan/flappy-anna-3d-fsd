@@ -19,4 +19,13 @@ venv/
 # want them to survive across machines.
 *.npz
 *.pt
+
+# Exceptions: the deployable R43 model pair (+ warm-start reference)
+# IS committed so a fresh checkout can run `run_eval_r43.py` without
+# re-training. Total ~18 MB. Add new exceptions here when promoting
+# additional weights to "deployable" status.
+!data/models/flappy_qnet_rl_score_wd_r39.pt.best.pt
+!data/models/vpn_encoder_r43.pt
+!data/models/vpn_encoder_d.pt
+
 /tmp/
