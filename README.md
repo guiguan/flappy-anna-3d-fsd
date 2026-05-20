@@ -302,7 +302,6 @@ scripts/flappy/
 
   # Story / comparison
   run_rl_score_wd_r42.py    The piggyback approach R43 replaced (failed at 9.12 s avg)
-  eval_r39_with_vpn_b.py    Template: how to eval R39 with an alternative encoder
 
 data/models/
   flappy_qnet_rl_score_wd_r39.pt.best.pt   R39 policy (40.43 s on PERFECT)
