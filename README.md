@@ -290,13 +290,19 @@ length (or set it to `None` to run indefinitely).
 scripts/flappy/
   flappy_dqn.py             single-file core: env, network, replay, BC, RL, encoder, viz
   agent_view.html           live agent-POV web view (served by an embedded server)
+
+  # Deployable / canonical run
   run_eval_r43.py           STANDALONE: load R39 + VPN_r43, run 5-min deployable eval
+  run_rl_score_wd_r43.py    Path B end-to-end: collect + train VPN + eval
+
+  # Reproducing the trained checkpoints
   run_rl_score_wd_r39.py    Phase 1: train R39 from scratch on PERFECT masks
-  run_rl_score_wd_r43.py    Path B Phases 2-4: collect + train VPN + eval
-  train_encoder_d.py        static supervised VPN training (synth-expert dataset)
-  collect_encoder_data.py   data collection for static VPN training
-  eval_r39_with_vpn*.py     ad-hoc eval scripts for various R39 + VPN combinations
-  run_rl_score_wd_r*.py     historical R-iteration launchers (R2-R44)
+  train_encoder_d.py        static supervised VPN training (produces vpn_encoder_d.pt)
+  collect_encoder_data.py   collects encoder_data.npz used by train_encoder_d
+
+  # Story / comparison
+  run_rl_score_wd_r42.py    The piggyback approach R43 replaced (failed at 9.12 s avg)
+  eval_r39_with_vpn_b.py    Template: how to eval R39 with an alternative encoder
 
 data/models/
   flappy_qnet_rl_score_wd_r39.pt.best.pt   R39 policy (40.43 s on PERFECT)
