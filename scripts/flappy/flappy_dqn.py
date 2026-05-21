@@ -972,12 +972,55 @@ class FlappyEnv:
         # jumpJustPressed) AND slow_press (Space -> jumpStarted via keys set).
         # Either alone has failed in different browser/focus states; one of
         # the two reliably advances the state machine.
+        #
+        # Recovery layers, applied in order when the basic input dance fails:
+        #   1. Force-reset hook: js sets window.__forceReset = true; the
+        #      game side (main.ts) honours it on the next physics tick and
+        #      jumps straight to Title, bypassing DEATH_DELAY_FRAMES and
+        #      the two-press Title-transition requirement.
+        #   2. Page reload: if the rAF loop appears dead (game tick not
+        #      advancing across a 250 ms probe), reload the tab and let the
+        #      wedge re-initialise.
         t0 = time.time()
+        iter_count = 0
+        last_tick = None
         while time.time() - t0 < deadline_s:
             arr = self._grab()
             st = self._state(arr)
             if st == "GAME":
                 return True, arr
+            # Loop-dead detector: probe `tick` twice with a small gap. If
+            # both reads return the same value, the game's rAF loop has
+            # stopped firing and no amount of input will advance it.
+            if self._use_state_wedge and iter_count > 0:
+                s1 = _agent_state()
+                t1 = (s1 or {}).get("tick") if s1 else None
+                if t1 is not None and t1 == last_tick:
+                    time.sleep(0.25)
+                    s2 = _agent_state()
+                    t2 = (s2 or {}).get("tick") if s2 else None
+                    if t2 is not None and t2 == t1:
+                        print(f"[_reach_game] game tick frozen at {t1}; reloading page")
+                        try:
+                            js("window.location.reload()")
+                        except Exception:
+                            pass
+                        time.sleep(3.0)   # wait for reload + game init
+                        # Reset the absolute-tick anchor since the page (and
+                        # window.__agentState.tick counter) just restarted.
+                        self._target_tick = None
+                        continue
+                last_tick = t1
+            # Escalation: after 2 unsuccessful input cycles, use the
+            # game-side force-reset hook to bypass the state machine.
+            if iter_count >= 2 and st == "GAMEOVER":
+                try:
+                    js("window.__forceReset = true;")
+                except Exception:
+                    pass
+                time.sleep(0.20)
+                iter_count += 1
+                continue
             if st == "GAMEOVER":
                 time.sleep(0.55)        # GAME OVER 30-frame input cooldown
                 click_at_xy(*CENTER)
@@ -987,6 +1030,7 @@ class FlappyEnv:
                 click_at_xy(*CENTER)
                 _slow_press()
                 time.sleep(0.30)
+            iter_count += 1
         return False, arr
 
     def reset(self):

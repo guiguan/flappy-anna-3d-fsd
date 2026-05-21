@@ -27,14 +27,14 @@ below.
 | R39 + VPN_b (R42 target baseline) | policy from PERFECT masks, encoder from synth-expert distribution | 9.73 s | — |
 | R42 v7 deployable (piggyback) | policy + VPN co-trained, MPS-shared | 6.20 s | — |
 | R39 + PERFECT (ceiling, oracle input) | policy reading wedge-rendered masks, not deployable | **40.43 s** | ~44 s |
-| **R43 deployable (this work)** | **R39 + VPN_r43, Path B** | **18.68 s** | **60.2 s** |
+| **R43 deployable (this work)** | **R39 + VPN_r43, Path B** | **18.68 s** | **91.9 s** |
 
 R43 deployable is 1.92x the prior best deployable. The longest single
-episode (60.2 s) exceeds R39's own PERFECT-mask average — when the
-encoder is clean, the policy can thread ~22 pillars consecutively.
+episode (91.9 s) is more than 2x R39's own PERFECT-mask average — when
+the encoder is clean, the policy can thread ~34 pillars consecutively.
 
-The gap between avg (18.7 s) and longest (60.2 s) — ratio 3.22 — is
-**variance**, not capability. The same model can play 60 s when its
+The gap between avg (18.7 s) and longest (91.9 s) — ratio 4.9 — is
+**variance**, not capability. The same model can play 90+ s when its
 inputs are clean and dies in <10 s when they aren't.
 
 ## Architecture
@@ -328,7 +328,7 @@ sibling project with the agent wedge enabled (production
   ```bash
   uv pip install --python ~/.local/share/uv/tools/browser-harness/bin/python numpy torch pillow matplotlib
   ```
-- Sibling project [`flappy-anna-3d`](../flappy-anna-3d) running on
+- Sibling project [`flappy-anna-3d`](https://github.com/guiguan/flappy-anna-3d) running on
   `http://localhost:5173` via `npm run dev`.
 
 ### Running
@@ -374,7 +374,7 @@ action, Q-values, and rolling stats during any training/eval run.
 
 ## Future directions
 
-R43's main weakness is variance: avg 18.7 s vs longest 60.2 s. The
+R43's main weakness is variance: avg 18.7 s vs longest 91.9 s. The
 policy is capable of long runs but inconsistent. Ideas, in rough
 effort-vs-payoff order:
 
@@ -400,7 +400,7 @@ effort-vs-payoff order:
 
 ## Acknowledgements
 
-- Game: [Flappy Anna 3D](http://www.annajc.com/) by Guan Gui.
+- Game: [Flappy Anna 3D](https://github.com/guiguan/flappy-anna-3d).
 - Browser control: [browser-harness](https://github.com/browser-use/browser-harness).
 - ViewParsingEncoder architecture inspired by the View Relation Module
   from [Pan et al., "Cross-view Semantic Segmentation for Sensing

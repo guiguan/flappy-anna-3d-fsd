@@ -29,3 +29,4 @@ venv/
 !data/models/vpn_encoder_d.pt
 
 /tmp/
+/recordings
