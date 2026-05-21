@@ -1,5 +1,7 @@
 # flappy-anna-3d-fsd
 
+[![Watch the video](https://img.youtube.com/vi/gssY-ZQx06g/maxresdefault.jpg)](https://www.youtube.com/watch?v=gssY-ZQx06g)
+
 A pixel-input neural-network agent for [Flappy Anna 3D](http://www.annajc.com/) —
 a small instance of the **Tesla-FSD-style problem shape: raw pixels in,
 actions out, in real wall-clock time**, no pausing the world to think.
